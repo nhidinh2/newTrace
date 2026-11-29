@@ -103,6 +103,12 @@ def test_offline_experiment_writes_reproducible_artifacts(
 
     metrics = json.loads((outdir / "metrics.json").read_text(encoding="utf-8"))
     assert metrics["results"]
+    for row in metrics["results"]:
+        assert row["distortion_pairs_sampled"] == row["distortion_cosine_pairs_sampled"]
+        assert row["distortion_pairs_sampled"] == (
+            row["distortion_pairs_evaluated"] + row["distortion_zero_distance_pairs"]
+        )
+    assert "zero evaluated pairs" in (outdir / "report.md").read_text().lower()
     assert metrics["split"]["test_count"] > 0
     assert metrics["judgment_source"] == "synthetic_fixture_labels"
 
@@ -162,3 +168,32 @@ def test_demo_script_runs_offline(session: Session, _no_network: None, capsys) -
         pass
     assert main(["--source", "fixtures", "--limit", "3"]) == 0
     assert "Ingestion run" in capsys.readouterr().out
+
+
+def test_geometry_diagnostics_do_not_depend_on_sweep_order(
+    session: Session, tmp_path: Path, _no_network: None
+) -> None:
+    run_ingestion(session, IngestOptions(source="fixtures", index=True))
+    saved = []
+    for index, methods in enumerate((["gaussian_rp", "sparse_rp"], ["sparse_rp", "gaussian_rp"])):
+        run = run_experiment(
+            session,
+            ExperimentConfig(
+                methods=methods,
+                dimensions=[16],
+                seed=17,
+                max_queries=2,
+                latency_repeats=1,
+                include_pagerank=False,
+                include_tfidf=False,
+                artifacts_dir=str(tmp_path / str(index)),
+            ),
+        )
+        assert run.status == "completed", run.errors
+        saved.append(
+            {
+                r["method"]: {k: v for k, v in r.items() if k.startswith("distortion_")}
+                for r in run.metrics["results"]
+            }
+        )
+    assert saved[0] == saved[1]

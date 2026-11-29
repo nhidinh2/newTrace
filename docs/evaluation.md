@@ -391,3 +391,27 @@ labels to measure it against, so the live report's clustering table is empty
 rather than filled with the system grading its own homework.
 
 See [limitations](limitations.md) for what the data itself does not cover.
+
+
+### Compression diagnostic sampling
+
+New dimension sweeps measure up to 2,000 unique unordered article pairs without
+replacement. Every representation and both geometry diagnostics use the same
+seeded pairs for a fixed row order, independent of sweep order. Small corpora
+whose pair population fits the budget are evaluated exhaustively. Sampling uses
+O(budget) auxiliary storage rather than materializing the quadratic population.
+
+Distance errors use float64 intermediates and exclude exactly zero original
+distances, whose relative ratios are undefined. Saved results disclose sampled,
+evaluated and excluded pair counts plus the maximum projected separation of
+excluded pairs. A zero error with zero evaluated pairs is a compatibility
+placeholder, not evidence of preservation. Cosine retains zero similarity for
+zero vectors and includes them in its disclosed count. Both diagnostics reject
+misaligned rows, nonfinite/nonreal inputs and invalid pair budgets. They assume
+that corresponding rows refer to the same article; row identities are not checked.
+
+Reports and the dashboard expose coverage; historical missing counts remain
+unknown. The corrected pair selection and zero-distance policy change diagnostic
+values, so rerun experiments before comparing with historical geometry metrics.
+No historical results are rewritten. These descriptive samples do not establish
+retrieval quality or statistical significance.
