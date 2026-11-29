@@ -169,6 +169,13 @@ def write_report(outdir: Path, metrics: dict[str, Any]) -> Path:
             ("mean |Δd|/d", "distortion_mean_abs_distortion"),
             ("p95 |Δd|/d", "distortion_p95_abs_distortion"),
             ("mean |Δcos|", "distortion_mean_abs_cosine_error"),
+            ("distance pairs", "distortion_pairs_evaluated"),
+            ("zero-distance pairs", "distortion_zero_distance_pairs"),
+            (
+                "max separation of zero-distance pairs",
+                "distortion_max_zero_distance_projected_distance",
+            ),
+            ("cosine pairs", "distortion_cosine_pairs_sampled"),
         ],
     )
     has_clustering = any("clustering_bcubed_f1" in r for r in rows)
@@ -289,6 +296,14 @@ measurement produced by `scripts/run_experiments.py`; nothing is estimated.
 ### Geometry: distance and cosine distortion
 
 {distortion_table}
+
+New runs sample up to 2,000 unique unordered pairs, using the same seeded pairs
+across configurations and diagnostics. Relative distance errors exclude pairs
+with zero original distance; their count and maximum projected separation are
+reported separately. Zero evaluated pairs means no measurement, even when the
+stored error is zero. Cosine uses zero similarity for zero vectors. Blank counts
+in historical runs mean coverage is unavailable, not zero. These are descriptive
+geometry diagnostics, not retrieval-quality or statistical-significance claims.
 
 ### Clustering
 

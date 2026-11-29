@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from math import isqrt
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -203,55 +205,86 @@ def load_projector(path: Path) -> BaseProjector:
     return projector
 
 
+def _sample_pairs(
+    n: int, sample_pairs: int, rng: np.random.Generator
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Uniform unordered pairs without replacement; O(budget) storage, no n² array."""
+    if isinstance(sample_pairs, bool) or not isinstance(sample_pairs, Integral) or sample_pairs < 1:
+        raise ValueError("sample_pairs must be a positive integer")
+    total = n * (n - 1) // 2
+    count = min(int(sample_pairs), total)
+    # Floyd's algorithm selects unique triangular indices without retry loops.
+    selected: set[int] = set()
+    for upper in range(total - count, total):
+        candidate = int(rng.integers(0, upper + 1))
+        selected.add(upper if candidate in selected else candidate)
+    ranks = sorted(selected)
+    i = np.array([(1 + isqrt(1 + 8 * rank)) // 2 for rank in ranks], dtype=np.int64)
+    j = np.array(
+        [rank - row * (row - 1) // 2 for rank, row in zip(ranks, i.tolist(), strict=True)],
+        dtype=np.int64,
+    )
+    return i, j
+
+
+def _diagnostic_inputs(original: Matrix, projected: Matrix) -> tuple[Matrix, Matrix]:
+    original, projected = np.asarray(original), np.asarray(projected)
+    for data in (original, projected):
+        if (
+            data.ndim != 2
+            or data.shape[1] == 0
+            or data.dtype.kind not in "fiu"
+            or not np.isfinite(data).all()
+        ):
+            raise ValueError("distortion requires finite real 2-D matrices with nonempty features")
+    if original.shape[0] != projected.shape[0]:
+        raise ValueError("distortion matrices must have aligned row counts")
+    return original, projected
+
+
 def pairwise_distortion(
     original: Matrix, projected: Matrix, *, rng: np.random.Generator, sample_pairs: int = 2000
 ) -> dict[str, float]:
-    """Empirical distance distortion, the JL-style diagnostic from the README."""
-    n = original.shape[0]
-    if n < 2:
-        return {"mean_abs_distortion": 0.0, "p95_abs_distortion": 0.0, "max_abs_distortion": 0.0}
-    pairs = min(sample_pairs, n * (n - 1) // 2)
-    i = rng.integers(0, n, size=pairs)
-    j = rng.integers(0, n, size=pairs)
-    mask = i != j
-    i, j = i[mask], j[mask]
-    if i.size == 0:
-        return {"mean_abs_distortion": 0.0, "p95_abs_distortion": 0.0, "max_abs_distortion": 0.0}
-    d_orig = np.linalg.norm(original[i] - original[j], axis=1)
-    d_proj = np.linalg.norm(projected[i] - projected[j], axis=1)
-    safe = d_orig > 1e-8
-    ratio = np.ones_like(d_orig)
-    ratio[safe] = d_proj[safe] / d_orig[safe]
+    """Relative distance error over unique pairs; disclose undefined zero-distance ratios."""
+    original, projected = _diagnostic_inputs(original, projected)
+    i, j = _sample_pairs(original.shape[0], sample_pairs, rng)
+    # Convert only sampled rows; avoid float32 overflow in subtraction/norms.
+    d_orig = np.linalg.norm(original[i].astype(np.float64) - original[j], axis=1)
+    d_proj = np.linalg.norm(projected[i].astype(np.float64) - projected[j], axis=1)
+    safe = d_orig > 0
+    ratio = d_proj[safe] / d_orig[safe]
     distortion = np.abs(ratio - 1.0)
     return {
-        "mean_abs_distortion": float(distortion.mean()),
-        "p95_abs_distortion": float(np.percentile(distortion, 95)),
-        "max_abs_distortion": float(distortion.max()),
-        "mean_ratio": float(ratio.mean()),
+        "mean_abs_distortion": float(distortion.mean()) if distortion.size else 0.0,
+        "p95_abs_distortion": float(np.percentile(distortion, 95)) if distortion.size else 0.0,
+        "max_abs_distortion": float(distortion.max()) if distortion.size else 0.0,
+        "mean_ratio": float(ratio.mean()) if ratio.size else 0.0,
         "pairs_sampled": int(i.size),
+        "pairs_evaluated": int(safe.sum()),
+        "zero_distance_pairs": int((~safe).sum()),
+        "max_zero_distance_projected_distance": float(d_proj[~safe].max())
+        if (~safe).any()
+        else 0.0,
     }
 
 
 def cosine_distortion(
     original: Matrix, projected: Matrix, *, rng: np.random.Generator, sample_pairs: int = 2000
 ) -> dict[str, float]:
-    """Absolute cosine-similarity error before/after compression."""
-    n = original.shape[0]
-    if n < 2:
-        return {"mean_abs_cosine_error": 0.0, "p95_abs_cosine_error": 0.0}
-    pairs = min(sample_pairs, n * (n - 1) // 2)
-    i = rng.integers(0, n, size=pairs)
-    j = rng.integers(0, n, size=pairs)
-    mask = i != j
-    i, j = i[mask], j[mask]
-    if i.size == 0:
-        return {"mean_abs_cosine_error": 0.0, "p95_abs_cosine_error": 0.0}
-    orig = l2_normalize(original)
-    proj = l2_normalize(projected)
-    cos_o = np.sum(orig[i] * orig[j], axis=1)
-    cos_p = np.sum(proj[i] * proj[j], axis=1)
-    err = np.abs(cos_o - cos_p)
+    """Absolute cosine error over unique pairs; zero vectors retain zero similarity."""
+    original, projected = _diagnostic_inputs(original, projected)
+    i, j = _sample_pairs(original.shape[0], sample_pairs, rng)
+
+    def similarities(data: Matrix) -> NDArray[np.float64]:
+        a, b = data[i].astype(np.float64), data[j].astype(np.float64)
+        for rows in (a, b):
+            norms = np.linalg.norm(rows, axis=1, keepdims=True)
+            rows /= np.where(norms == 0, 1, norms)
+        return np.sum(a * b, axis=1)
+
+    err = np.abs(similarities(original) - similarities(projected))
     return {
-        "mean_abs_cosine_error": float(err.mean()),
-        "p95_abs_cosine_error": float(np.percentile(err, 95)),
+        "mean_abs_cosine_error": float(err.mean()) if err.size else 0.0,
+        "p95_abs_cosine_error": float(np.percentile(err, 95)) if err.size else 0.0,
+        "cosine_pairs_sampled": int(i.size),
     }

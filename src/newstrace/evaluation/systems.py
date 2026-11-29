@@ -323,7 +323,6 @@ def run_experiment(
     settings = settings or get_settings()
     config = config or ExperimentConfig(seed=settings.random_seed)
     set_global_seed(config.seed)
-    rng = np.random.default_rng(config.seed)
 
     run = EvaluationRun(
         kind="dimension_sweep",
@@ -342,7 +341,7 @@ def run_experiment(
     outdir.mkdir(parents=True, exist_ok=True)
 
     try:
-        metrics = _execute(session, config, settings, rng, outdir)
+        metrics = _execute(session, config, settings, outdir)
     except Exception as exc:
         logger.exception("Experiment failed")
         run.status = "failed"
@@ -364,7 +363,6 @@ def _execute(
     session: Session,
     config: ExperimentConfig,
     settings: Settings,
-    rng: np.random.Generator,
     outdir: Path,
 ) -> dict[str, Any]:
     articles = list(session.execute(select(Article).order_by(Article.id)).scalars())
@@ -530,8 +528,12 @@ def _execute(
             per_query_rows.extend(rows)
 
             distortion = {
-                **pairwise_distortion(full.matrix, projected_all, rng=rng),
-                **cosine_distortion(full.matrix, projected_all, rng=rng),
+                **pairwise_distortion(
+                    full.matrix, projected_all, rng=np.random.default_rng(config.seed)
+                ),
+                **cosine_distortion(
+                    full.matrix, projected_all, rng=np.random.default_rng(config.seed)
+                ),
             }
 
             clustering_metrics: dict[str, float] | None = None

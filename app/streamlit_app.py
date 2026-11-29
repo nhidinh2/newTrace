@@ -106,6 +106,10 @@ COLUMN_LABELS = {
     "artifact_path": "Artifact",
     "dimension": "Dimension",
     "distortion_mean_abs_cosine_error": "Mean absolute cosine error",
+    "distortion_pairs_evaluated": "Distance pairs evaluated",
+    "distortion_zero_distance_pairs": "Zero-distance pairs excluded",
+    "distortion_max_zero_distance_projected_distance": "Maximum separation of equal vectors",
+    "distortion_cosine_pairs_sampled": "Cosine pairs evaluated",
     "domain": "Source",
     "duplicate_of": "Copy of",
     "duplicates": "Duplicates",
@@ -611,6 +615,27 @@ def page_experiments() -> None:
         if "method" in shown.columns:
             shown["method"] = shown["method"].map(method_label)
         st.dataframe(shown, width="stretch", hide_index=True, column_config=column_config(shown))
+        st.subheader("Geometry diagnostic coverage")
+        geometry_columns = [
+            "method",
+            "dimension",
+            "distortion_pairs_evaluated",
+            "distortion_zero_distance_pairs",
+            "distortion_max_zero_distance_projected_distance",
+            "distortion_cosine_pairs_sampled",
+        ]
+        coverage = frame[[c for c in geometry_columns if c in frame.columns]].copy()
+        if "method" in coverage.columns:
+            coverage["method"] = coverage["method"].map(method_label)
+        st.dataframe(
+            coverage, width="stretch", hide_index=True, column_config=column_config(coverage)
+        )
+        st.caption(
+            "New runs share up to 2,000 seeded unique pairs across configurations. "
+            "Relative distance errors exclude equal original vectors; their projected separation "
+            "is reported separately. Zero evaluated pairs means no measurement. Missing historical "
+            "counts mean coverage is unavailable. Cosine uses zero similarity for zero vectors."
+        )
         for filename, caption in (
             ("quality_vs_dimension.png", "Quality versus dimension"),
             ("quality_vs_memory.png", "Quality versus index memory"),
