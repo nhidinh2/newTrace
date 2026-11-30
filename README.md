@@ -245,6 +245,10 @@ BM25 over SQLite's FTS5 is available as `--method bm25`, and is what the
   threshold are fitted on the earliest 60% / next 20% of articles; reported
   numbers come from the last 20%. `ChronologicalSplit.assert_no_leakage()` runs
   before every experiment, so no projector has seen a test-period article.
+- **Saved transforms retain their settings.** Projector artifacts preserve
+  normalization, seed and fit metadata, and reload independently of filename
+  suffix. Normalized and unnormalized vectors use separate fit IDs. See
+  [replay and legacy-artifact limits](docs/evaluation.md#replaying-saved-projectors).
 - **Near-duplicates are excluded from the relevant set.** A syndicated copy is
   not independent coverage, so retrieving one earns no credit. Left in, every
   method scored an identical 0.917 — the task collapses to "find the

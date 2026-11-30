@@ -58,6 +58,15 @@ keyed by `(article, model, method, dimension, fit_version)`. Compressed
 representations are additional rows, so several representations coexist and
 search can switch between them at query time.
 
+**Projector artifacts preserve transform settings.** Identity JSON and
+scikit-learn joblib saves use a versioned payload containing method, effective
+dimension, seed, output-normalization policy and fit metadata, plus the learned
+model for compressed methods. Loading detects the serialization from contents,
+independently of the filename suffix. Only fitted projectors can be saved;
+unknown format versions and missing fitted models are rejected. Normalized and
+unnormalized transforms have separate fit IDs, preventing their stored vectors
+from replacing one another. Default normalized fit IDs remain unchanged.
+
 **Clustering is single-pass and windowed.** `OnlineClusterer` only compares an
 incoming article against clusters active in the recent window, and updates
 centroids incrementally, so memory grows with live clusters rather than with

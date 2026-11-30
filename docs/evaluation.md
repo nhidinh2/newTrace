@@ -41,6 +41,31 @@ what produces a signal.
 silver labels derived from the system's own clustering. The report records which
 was used. This run used `synthetic_fixture_labels`.
 
+### Replaying saved projectors
+
+`load_projector(path)` restores the effective dimension, random seed, fit
+metadata and `normalize_output` policy together with the learned transform.
+The file extension does not select the loader: identity projectors use JSON,
+and SVD/Gaussian RP/sparse RP use joblib. New saves record a format version;
+unsupported future versions fail explicitly. Save requires a fitted projector
+and rejects an unfitted instance before creating or overwriting the destination.
+The usual floating-point tolerances still apply when comparing replayed vectors.
+
+Unversioned artifacts remain readable without rewriting them. Missing settings
+use the historical defaults (`normalize_output=True`, seed 549, empty metadata).
+Old identity artifacts did not record seed or fit metadata, and no old format
+recorded normalization. If an old artifact was saved with nondefault settings,
+those missing values cannot be recovered automatically: resave the original
+in-memory fit or refit from its original training inputs before comparing it.
+This change does not repair or reinterpret historical benchmark measurements.
+
+Fit IDs now distinguish unnormalized output from the default normalized output;
+default IDs stay compatible with existing database rows. These IDs describe
+configuration and fit metadata, including sample count; they are not a hash of
+training contents or learned model weights. Preserve the artifact, input corpus
+and recorded environment together when reproducing an experiment. Joblib loads
+remain intended for trusted local artifacts in a compatible library environment.
+
 ## Retrieval quality versus cost
 
 Baseline embedding: `all-MiniLM-L6-v2`, d=384, 27 queries over 135 articles.
