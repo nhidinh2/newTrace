@@ -2,7 +2,7 @@
 
 All projectors share one interface so retrieval and clustering never need to
 know which representation they are running on.  Fits are seeded and saved with
-version metadata so an experiment can be replayed exactly.
+version metadata so its transform settings can be replayed.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from newstrace.utils import sha256_obj
 Matrix = NDArray[np.float32]
 
 METHODS = ("full", "svd", "gaussian_rp", "sparse_rp")
+ARTIFACT_FORMAT_VERSION = 1
 
 
 class Projector(Protocol):
@@ -51,16 +52,31 @@ class BaseProjector:
 
     def fit_version(self, source_model: str, fit_article_count: int) -> str:
         """Stable identifier for this fit, used as the embedding ``fit_version``."""
-        return sha256_obj(
-            {
-                "method": self.method,
-                "dimension": self.dimension,
-                "seed": self.random_seed,
-                "model": source_model,
-                "n_fit": fit_article_count,
-                "meta": self.meta,
-            }
-        )[:16]
+        identity = {
+            "method": self.method,
+            "dimension": self.dimension,
+            "seed": self.random_seed,
+            "model": source_model,
+            "n_fit": fit_article_count,
+            "meta": self.meta,
+        }
+        # Keep historical default-normalized fit IDs stable, while preventing
+        # unnormalized vectors from overwriting them in the representation store.
+        if not self.normalize_output:
+            identity["normalize_output"] = False
+        return sha256_obj(identity)[:16]
+
+    def _artifact_payload(self) -> dict[str, Any]:
+        if not self.fitted:
+            raise RuntimeError(f"{self.method} projector must be fitted before save")
+        return {
+            "format_version": ARTIFACT_FORMAT_VERSION,
+            "method": self.method,
+            "dimension": self.dimension,
+            "random_seed": self.random_seed,
+            "normalize_output": self.normalize_output,
+            "meta": self.meta,
+        }
 
     def save(self, path: Path) -> None:
         raise NotImplementedError
@@ -87,10 +103,9 @@ class IdentityProjector(BaseProjector):
         return self._post_transform(x)
 
     def save(self, path: Path) -> None:
+        payload = self._artifact_payload()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"method": self.method, "dimension": self.dimension}), encoding="utf-8"
-        )
+        path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 @dataclass
@@ -127,17 +142,12 @@ class SklearnProjector(BaseProjector):
     def save(self, path: Path) -> None:
         import joblib
 
+        payload = self._artifact_payload()
+        if self.model is None:
+            raise RuntimeError(f"{self.method} projector must have a fitted model before save")
+        payload["model"] = self.model
         path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(
-            {
-                "method": self.method,
-                "dimension": self.dimension,
-                "random_seed": self.random_seed,
-                "meta": self.meta,
-                "model": self.model,
-            },
-            path,
-        )
+        joblib.dump(payload, path)
 
 
 @dataclass
@@ -185,20 +195,34 @@ def make_projector(method: str, dimension: int, *, random_seed: int = 549) -> Ba
 
 
 def load_projector(path: Path) -> BaseProjector:
-    """Load a projector previously written by :meth:`BaseProjector.save`."""
-    if path.suffix == ".json":
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        proj = IdentityProjector(dimension=int(payload["dimension"]))
-        proj.fitted = True
-        return proj
-    import joblib
+    """Load a trusted saved fit, including legacy JSON and joblib artifacts.
 
-    payload = joblib.load(path)
-    projector = make_projector(payload["method"], int(payload["dimension"]))
-    assert isinstance(projector, SklearnProjector)
-    projector.model = payload["model"]
+    Detect the serialization from its contents: identity saves are JSON and
+    compressed fits are joblib, regardless of the caller's filename suffix.
+    """
+    with path.open("rb") as stream:
+        first = stream.read(1)
+        while first and first in b" \t\r\n":
+            first = stream.read(1)
+    if first == b"{":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        import joblib
+
+        payload = joblib.load(path)
+    version = payload.get("format_version", 0)
+    if version not in (0, ARTIFACT_FORMAT_VERSION):
+        raise ValueError(f"unsupported projector artifact format version: {version!r}")
+    dimension = int(payload["dimension"])
+    projector = make_projector(payload["method"], dimension)
+    projector.dimension = dimension  # The identity factory deliberately ignores target dimension.
+    if isinstance(projector, SklearnProjector):
+        if payload.get("model") is None:
+            raise ValueError("projector artifact does not contain a fitted model")
+        projector.model = payload["model"]
     projector.random_seed = int(payload.get("random_seed", 549))
     projector.meta = dict(payload.get("meta") or {})
+    projector.normalize_output = payload.get("normalize_output", True)
     projector.fitted = True
     return projector
 
