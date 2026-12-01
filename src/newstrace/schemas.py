@@ -39,6 +39,41 @@ class HealthResponse(BaseModel):
     full_text_index: bool = False
 
 
+class ArticleCoverageCounts(BaseModel):
+    article_count: int
+    duplicate_count: int
+    non_duplicate_count: int
+    dated_count: int
+    undated_count: int
+    clustered_count: int
+    unclustered_count: int
+
+
+class CorpusCoverageTotals(ArticleCoverageCounts):
+    known_domain_count: int
+    unknown_domain_article_count: int
+
+
+class SourceCoverage(ArticleCoverageCounts):
+    source_domain: str | None
+
+
+class CorpusCoverageResponse(BaseModel):
+    totals: CorpusCoverageTotals
+    source_group_count: int
+    sources: list[SourceCoverage]
+    limit: int
+    offset: int
+    note: str = (
+        "Counts cover all stored articles, including detected near-duplicates. "
+        "Non-duplicate means not flagged by the detector, not verified independence. "
+        "Domains measure coverage breadth, not ownership, reliability or truth. "
+        "Missing dates are not replaced by retrieval times; story membership is not "
+        "a measure of clustering accuracy. Source keys are lowercased and space-trimmed; "
+        "null denotes an unknown domain. Totals cover the whole corpus, not just this page."
+    )
+
+
 class TopicResponse(BaseModel):
     key: str
     display_name: str
