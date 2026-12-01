@@ -332,3 +332,24 @@ corroboration, and source counts do not establish truth. Full list in
 | Markov chains | PageRank as a stationary distribution | Convergence iterations, damping sensitivity |
 
 </details>
+
+### Audit corpus coverage
+
+Open **Health → Corpus coverage** to inspect dated reports, reports outside
+stories, missing source domains and detected copies. A stacked source chart
+and paged table show where stored coverage comes from, including gaps by domain.
+The 10/25/50-source pages sort by report count and then domain; changing page
+size resets the page, and a shrinking corpus clamps it to an available page.
+
+`GET /health/coverage?limit=25&offset=0` exposes the same audit. `totals` always
+covers the whole stored corpus, including copies; `sources` is the selected
+page and `source_group_count` includes an unknown-domain group when needed.
+The endpoint is read-only and does not load an embedding model. Limits are
+1–200 source groups, with a nonnegative offset.
+
+Counts describe dataset coverage, not news completeness or quality. Reports
+without publication dates stay undated even if they have retrieval timestamps.
+A story assignment does not establish clustering accuracy. “Not flagged as
+copies” does not establish independent reporting, and distinct domains may
+share ownership or original material. Source keys are lowercased and trimmed
+of surrounding spaces for this view only; blank keys form an unknown group.

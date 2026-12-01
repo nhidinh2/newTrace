@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 from newstrace import __version__
 from newstrace.claims.evidence import load_claims
 from newstrace.config import get_llm_settings, get_settings, load_topics
+from newstrace.coverage import corpus_coverage
 from newstrace.db import create_all, session_scope
 from newstrace.ingestion.deduplicate import strip_site_suffix
 from newstrace.ingestion.pipeline import latest_run
@@ -638,6 +639,74 @@ def page_experiments() -> None:
             st.markdown(report.read_text(encoding="utf-8"))
 
 
+def render_corpus_coverage(session) -> None:
+    st.subheader("Corpus coverage")
+    page_size = st.selectbox("Sources per page", [10, 25, 50], index=1, key="coverage_size")
+    if st.session_state.get("_coverage_size") != page_size:
+        st.session_state["coverage_page"] = 1
+    st.session_state["_coverage_size"] = page_size
+    page = int(st.session_state.get("coverage_page", 1))
+    audit = corpus_coverage(session, limit=page_size, offset=(page - 1) * page_size)
+    totals = audit.totals
+    columns = st.columns(4)
+    columns[0].metric("Dated reports", f"{totals.dated_count} / {totals.article_count}")
+    columns[1].metric("Outside stories", totals.unclustered_count)
+    columns[2].metric("Missing source domain", totals.unknown_domain_article_count)
+    columns[3].metric("Detected copies", totals.duplicate_count)
+    st.caption(
+        f"{totals.known_domain_count} known source domains · "
+        f"{totals.undated_count} reports without publication dates · "
+        f"{totals.clustered_count} reports assigned to stories. "
+        "All counts include detected copies."
+    )
+    st.caption(audit.note)
+    if not totals.article_count:
+        st.info("No stored articles to audit. Ingest reports to inspect corpus coverage.")
+        return
+    pages = max(1, (audit.source_group_count + page_size - 1) // page_size)
+    if page > pages:
+        page = pages
+        st.session_state["coverage_page"] = page
+        audit = corpus_coverage(session, limit=page_size, offset=(page - 1) * page_size)
+    selected = st.number_input(
+        "Source page", min_value=1, max_value=pages, step=1, key="coverage_page"
+    )
+    if selected != page:
+        audit = corpus_coverage(session, limit=page_size, offset=(selected - 1) * page_size)
+    if not audit.sources:
+        st.info("Source coverage changed while reading. Refresh to inspect the current page.")
+        return
+    frame = pd.DataFrame(
+        [
+            {
+                "Source": row.source_domain or "(unknown domain)",
+                "Reports": row.article_count,
+                "Not flagged as copies": row.non_duplicate_count,
+                "Detected copies": row.duplicate_count,
+                "Missing publication date": row.undated_count,
+                "Outside stories": row.unclustered_count,
+            }
+            for row in audit.sources
+        ]
+    )
+    st.caption(
+        f"Source groups {(selected - 1) * page_size + 1}–"
+        f"{(selected - 1) * page_size + len(audit.sources)} of {audit.source_group_count}. "
+        "Ordered by report count, then domain; unknown domains sort last on ties. "
+        "Pages are live views and may move during ingestion."
+    )
+    st.bar_chart(
+        frame.set_index("Source")[["Not flagged as copies", "Detected copies"]],
+        horizontal=True,
+        height=max(240, min(1000, len(frame) * 30)),
+        sort=False,
+        x_label="Source",
+        y_label="Stored reports — sources on this page",
+        color=["#67b7dc", "#e5ad62"],
+    )
+    st.dataframe(frame, hide_index=True, width="stretch")
+
+
 def page_health() -> None:
     st.header("Health")
     settings = get_settings()
@@ -661,6 +730,8 @@ def page_health() -> None:
             ),
         )
         cols[3].metric("Version", __version__)
+
+        render_corpus_coverage(session)
 
         st.subheader("Models and configuration")
         settings_frame = pd.DataFrame(
