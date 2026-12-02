@@ -84,7 +84,42 @@ aggregate is re-read before every use, which catches another process
 ingesting and lets the matrix be *extended* rather than rebuilt; and
 `store_vectors` calls `invalidate`, because rewriting a vector in place
 changes neither number. The database is part of the key, so rebinding the
-engine cannot serve the previous corpus.
+engine cannot serve the previous corpus. Bind object identity is used instead
+of the URL: two `sqlite:///:memory:` engines are separate corpora even when
+their row counts and primary keys match. Rebinding a connection conservatively
+uses a separate cache namespace as well.
+
+**Uncommitted indexes stay in their writing transaction.** ORM embedding and
+projector writes, plus article deletions that can cascade to embeddings, are
+tracked at flush. A writer can search its pending vectors without publishing
+them to other sessions or mutating a shared index during append. Its private
+entries are discarded when the root transaction commits, rolls back or closes;
+savepoint completion discards private snapshots too. Rewrites/deletes evict
+shared entries at flush and again at root completion, since a concurrent reader
+may have cached the old committed data in between. Committed append-only
+ingestion still extends the shared matrix in place; read-only sessions on the
+same engine reuse it across requests. The existing entry limit also bounds
+private entries. These rules govern the cache, not database isolation: callers
+should request the index again after writes or transaction boundaries. Retained
+retriever references are not refreshed by invalidation, and committed appends
+can extend shared references in place.
+
+Bulk SQL bypasses ORM flush tracking. Such writers must call
+`invalidate(method, session=writing_session)` after each batch of changes and
+before searching; the session argument marks subsequent cached reads private
+until transaction completion. The legacy session-free call only clears current
+entries. Cross-process in-place rewrites still require explicit invalidation or
+process restart; `(count, max id)` detects population changes, not all possible
+replacement/update sequences. Long-lived database snapshots require their own
+transaction/isolation policy; this cache does not implement multi-version
+database snapshots.
+
+Connection-bound sessions always use private entries. When the caller owns an
+outer `Connection` transaction, it must also call `invalidate` after completing
+that outer transaction: Session lifecycle events cannot observe its eventual
+commit or rollback. Transactions already open when the cache module is imported
+also use private entries conservatively, because their earlier flushes could
+not be observed. `store_vectors` explicitly marks its writing session too.
 
 **Duplicate candidates come from an index, not a window scan.** Each article
 writes blocking keys into `article_signatures`: eight 8-bit SimHash bands over
