@@ -19,7 +19,10 @@ The cache holds one :class:`~newstrace.retrieval.exact.DenseRetriever` per
   the count nor the maximum id.
 
 Both are needed: the signature covers other processes, the explicit call
-covers this one.
+covers this one. Keys use bind object identity, not its URL. ORM vector writes
+use transaction-private entries; commit, rollback, savepoint completion and
+session close discard them. Committed append-only growth still extends shared
+indexes. Rewrites/deletes also invalidate shared entries at transaction end.
 """
 
 from __future__ import annotations
@@ -31,12 +34,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Connection, Engine, event, func, select
+from sqlalchemy.orm import Session, SessionTransaction
 
 from newstrace.config import Settings, get_settings
 from newstrace.logging import get_logger
-from newstrace.models import EmbeddingRecord, ProjectionArtifact
+from newstrace.models import Article, EmbeddingRecord, ProjectionArtifact
 from newstrace.representations.embedder import from_blob
 from newstrace.representations.projection import load_projector
 from newstrace.representations.registry import latest_fit_version
@@ -47,12 +50,15 @@ logger = get_logger(__name__)
 # The database is part of the key: one process can rebind the engine (tests
 # do, and so does anything pointed at a second corpus), and a matrix from the
 # previous database would otherwise be served for the new one.
-IndexKey = tuple[str, str, int | None, str | None]
+IndexKey = tuple[Engine | Connection, str, int | None, str | None, SessionTransaction | None]
+_WRITES = "newstrace_retrieval_cache_writes"
+_OBSERVED = "newstrace_retrieval_cache_transaction"
 
 
-def _bind_key(session: Session) -> str:
-    bind = session.get_bind()
-    return str(getattr(bind, "url", bind))
+def _bind_key(session: Session) -> Engine | Connection:
+    # Equal URLs can name independent in-memory databases, or a replaced file.
+    # Connection-bound sessions may be inside an externally managed transaction.
+    return session.get_bind(mapper=EmbeddingRecord)
 
 
 @dataclass
@@ -65,8 +71,66 @@ class _Entry:
 
 
 _CACHE: OrderedDict[IndexKey, _Entry] = OrderedDict()
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _STATS = {"hits": 0, "misses": 0, "extends": 0}
+
+
+def _evict_transaction(transaction: SessionTransaction | None) -> None:
+    for key in [key for key in _CACHE if key[4] is transaction and transaction is not None]:
+        del _CACHE[key]
+
+
+def _evict_shared(bind: Engine | Connection) -> None:
+    engine = bind.engine if isinstance(bind, Connection) else bind
+    for key in [key for key in _CACHE if key[0] is engine and key[4] is None]:
+        del _CACHE[key]
+
+
+@event.listens_for(Session, "after_transaction_create")
+def _transaction_started(session: Session, transaction: SessionTransaction) -> None:
+    if transaction.parent is None:
+        session.info[_OBSERVED] = transaction
+
+
+@event.listens_for(Session, "after_flush")
+def _track_vector_writes(session: Session, flush_context: Any) -> None:
+    """Keep ORM writes private until the enclosing transaction ends.
+
+    Appends leave shared entries intact: their signatures will detect the new
+    rows after commit. Rewrites, deletes and artifact changes need eviction both
+    now and at transaction end (another reader can cache old committed rows).
+    """
+    changed = [
+        obj
+        for obj in session.new | session.dirty | session.deleted
+        if isinstance(obj, (EmbeddingRecord, ProjectionArtifact))
+        or (isinstance(obj, Article) and obj in session.deleted)
+    ]
+    if not changed:
+        return
+    with _LOCK:
+        writes = session.info.setdefault(_WRITES, {})
+        for obj in changed:
+            bind = session.get_bind(mapper=type(obj))
+            destructive = not isinstance(obj, EmbeddingRecord) or obj not in session.new
+            writes[bind] = writes.get(bind, False) or destructive
+            if destructive:
+                _evict_shared(bind)
+        _evict_transaction(session.get_transaction())
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _transaction_ended(session: Session, transaction: SessionTransaction) -> None:
+    with _LOCK:
+        if transaction.parent is None:
+            _evict_transaction(transaction)
+            session.info.pop(_OBSERVED, None)
+            for bind, destructive in session.info.pop(_WRITES, {}).items():
+                if destructive:
+                    _evict_shared(bind)
+        elif transaction.nested:
+            # A savepoint may have rolled back a matrix already read by its root.
+            _evict_transaction(session.get_transaction())
 
 
 def _filtered(stmt: Any, method: str, dimension: int | None, fit_version: str | None) -> Any:
@@ -146,10 +210,17 @@ def get_index(
         # Resolve before keying: two fits of the same (method, dimension) are
         # two coordinate systems, and an index must hold exactly one.
         fit_version = latest_fit_version(session, method=method, dimension=dimension)
-    key: IndexKey = (_bind_key(session), method, dimension, fit_version)
-
     with _LOCK:
         count, max_id = _signature(session, method, dimension, fit_version)
+        # The signature query can autoflush writes; resolve their scope after it.
+        bind = _bind_key(session)
+        if session.info.get(_OBSERVED) is not session.get_transaction():
+            # This transaction predates importing the cache; earlier flushes
+            # could have escaped our listeners, so never publish its matrix.
+            session.info.setdefault(_WRITES, {})[bind] = True
+        private = bind in session.info.get(_WRITES, {}) or isinstance(bind, Connection)
+        scope = session.get_transaction() if private else None
+        key: IndexKey = (bind, method, dimension, fit_version, scope)
         if count == 0:
             _CACHE.pop(key, None)
             return None
@@ -200,9 +271,16 @@ def get_index(
         return retriever
 
 
-def invalidate(method: str | None = None) -> None:
-    """Drop cached indexes after vectors are written in place."""
+def invalidate(method: str | None = None, *, session: Session | None = None) -> None:
+    """Drop indexes; pass the writing session for bulk SQL/external writers.
+
+    ORM writes are tracked automatically. A session marks the current writes as
+    private even when bulk SQL bypasses the ORM flush events.
+    """
     with _LOCK:
+        if session is not None:
+            bind = _bind_key(session)
+            session.info.setdefault(_WRITES, {})[bind] = True
         if method is None:
             _CACHE.clear()
             return
