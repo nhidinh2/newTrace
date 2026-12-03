@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from newstrace.config import Settings, get_settings
 from newstrace.logging import get_logger
 from newstrace.models import Article, ClusterMembership
+from newstrace.representations.embedder import get_embedder
 from newstrace.representations.registry import load_vectors
 from newstrace.retrieval import fulltext
 from newstrace.retrieval.exact import DenseRetriever, ScoredHit, TfidfRetriever
@@ -135,21 +136,35 @@ def search(
     else:
         # Cached: building the matrix from stored blobs costs far more than the
         # search itself, and the corpus changes only when something is ingested.
+        embedder = get_embedder(settings)
         retriever = get_index(
             session,
             method=method,
             fit_version=request.fit_version,
             dimension=request.dimension,
             settings=settings,
+            embedder=embedder,
         )
         if retriever is None and method != "full":
             notes.append(
-                f"no stored '{method}' vectors (dimension={request.dimension}); "
+                f"no compatible '{method}' vectors/query projector for {embedder.name} "
+                f"(dimension={request.dimension}); "
                 "falling back to the full-dimensional baseline"
             )
-            retriever = get_index(session, method="full", settings=settings)
+            retriever = get_index(session, method="full", settings=settings, embedder=embedder)
         if retriever is None:
-            return SearchResponse(request.query, method, [], 0.0, 0, ["no embeddings available"])
+            return SearchResponse(
+                request.query,
+                method,
+                [],
+                (time.perf_counter() - started) * 1000.0,
+                0,
+                [
+                    *notes,
+                    f"no compatible embeddings for {embedder.name}; "
+                    "re-index articles with the active embedding backend or use BM25/TF-IDF",
+                ],
+            )
         hits = retriever.search(request.query, k=candidate_k, allowed_ids=allowed)
 
     hits = [h for h in hits if h.article_id in allowed]

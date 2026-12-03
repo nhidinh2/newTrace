@@ -54,7 +54,7 @@ across the two backends, so the clustering threshold is stored per backend
 `clustering.online.default_threshold` picks the right one.
 
 **One blob per embedding.** `EmbeddingRecord` stores a float32 `LargeBinary`
-keyed by `(article, model, method, dimension, fit_version)`. Compressed
+keyed by `(article, model, method, dimension, fit_version, model, query_dimension)`. Compressed
 representations are additional rows, so several representations coexist and
 search can switch between them at query time.
 
@@ -79,12 +79,35 @@ on the earliest 60% / next 20% of articles; the final numbers come from the last
 **Indexes are built once per process, not once per query.** A search used to
 read every stored blob, stack it and normalise it -- 230 ms against a 6 ms
 scan. `retrieval/index.py` caches one retriever per `(database, method,
-dimension, fit_version)` and keeps it honest two ways: a `(count, max id)`
+dimension, fit_version, model, query_dimension)` and keeps it honest two ways: a `(count, max id)`
 aggregate is re-read before every use, which catches another process
 ingesting and lets the matrix be *extended* rather than rebuilt; and
 `store_vectors` calls `invalidate`, because rewriting a vector in place
 changes neither number. The database is part of the key, so rebinding the
 engine cannot serve the previous corpus.
+
+**Serving uses the actual query encoder's model.** `search` resolves the
+embedder from the supplied settings once, including an automatic hashing
+fallback. The same instance encodes queries and scopes cached index signatures,
+row loads, append-only growth and newest-fit selection by `model_name`. Full
+vectors must match its input dimension. A compressed index additionally needs
+an existing saved projector whose database source model, method and dimension
+match its vectors; the loaded projector's method, output dimension and learned
+input width must also match. An unavailable representation falls back only to
+compatible full vectors. If those are absent, API notes and Search warnings
+explain how to re-index or use BM25/TF-IDF. Results cover only compatible stored
+rows, so changing backends can reduce dense-search coverage until re-indexing.
+Lexical search does not construct an embedding model.
+
+`store_vectors` preserves records from other models even when fit IDs coincide.
+`load_vectors(model_name=...)` selects the newest fit within that model. Direct
+`get_index` callers can pass `embedder=` for serving checks; omitting it retains
+the legacy unscoped interface for callers scoring explicitly supplied vectors.
+Model names and stored metadata are declarations, not hashes of model weights,
+preprocessing or corpus contents. This does not repair mislabeled old rows or
+prove that a saved projector was fitted on their exact corpus. Rebuild affected
+representations when their lineage is uncertain. Trusted local artifact files
+must remain readable; corrupt serialized artifacts still surface load errors.
 
 **Duplicate candidates come from an index, not a window scan.** Each article
 writes blocking keys into `article_signatures`: eight 8-bit SimHash bands over

@@ -77,6 +77,7 @@ def ensure_embeddings(
                 EmbeddingRecord.article_id.in_([a.id for a in articles]),
                 EmbeddingRecord.method == "full",
                 EmbeddingRecord.model_name == embedder.name,
+                EmbeddingRecord.dimension == embedder.dimension,
             )
         ).scalars()
     }
@@ -126,6 +127,7 @@ def store_vectors(
                 EmbeddingRecord.method == method,
                 EmbeddingRecord.fit_version == fit_version,
                 EmbeddingRecord.dimension == dimension,
+                EmbeddingRecord.model_name == model_name,
             )
         ).scalars()
     }
@@ -158,7 +160,7 @@ def store_vectors(
 
 
 def latest_fit_version(
-    session: Session, *, method: str, dimension: int | None = None
+    session: Session, *, method: str, dimension: int | None = None, model_name: str | None = None
 ) -> str | None:
     """The most recently written ``fit_version`` for a representation.
 
@@ -172,6 +174,8 @@ def latest_fit_version(
     stmt = select(EmbeddingRecord.fit_version).where(EmbeddingRecord.method == method)
     if dimension is not None:
         stmt = stmt.where(EmbeddingRecord.dimension == dimension)
+    if model_name is not None:
+        stmt = stmt.where(EmbeddingRecord.model_name == model_name)
     row = session.execute(stmt.order_by(EmbeddingRecord.id.desc()).limit(1)).scalar_one_or_none()
     return str(row) if row is not None else None
 
@@ -191,7 +195,9 @@ def load_vectors(
     different coordinate systems in one matrix.
     """
     if fit_version is None:
-        fit_version = latest_fit_version(session, method=method, dimension=dimension)
+        fit_version = latest_fit_version(
+            session, method=method, dimension=dimension, model_name=model_name
+        )
     stmt = select(EmbeddingRecord).where(EmbeddingRecord.method == method)
     if fit_version is not None:
         stmt = stmt.where(EmbeddingRecord.fit_version == fit_version)

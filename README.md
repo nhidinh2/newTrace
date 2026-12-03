@@ -213,6 +213,14 @@ story, which is the next step.
 
 ## Serving the index
 
+Dense search uses only vectors recorded for the active query encoder's actual
+model (including the hashing fallback). Compressed search also checks its saved
+query projector. An unavailable representation falls back to compatible full
+vectors; when none exist, the API and Search view explain how to re-index or use
+BM25/TF-IDF. Changing embedding backends may reduce dense-search coverage until
+articles are indexed with the new backend. See [serving lineage](docs/architecture.md)
+for the checks and metadata limits.
+
 The retrieval numbers above are scan times. What a query actually costs is a
 different question, and until recently the answer was "mostly not retrieval":
 every request rebuilt the index from stored blobs, and the default filter read
