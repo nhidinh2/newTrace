@@ -6,7 +6,7 @@ is roughly 230 ms -- against a 6 ms search -- so doing it per request made the
 serving path forty times slower than the retrieval it was serving.
 
 The cache holds one :class:`~newstrace.retrieval.exact.DenseRetriever` per
-``(method, dimension, fit_version)`` and keeps it current in two ways:
+``(method, dimension, fit_version, model, query_dimension)`` and keeps it current in two ways:
 
 * a *signature* -- the row count and the highest ``embedding_records`` primary
   key for that representation -- is re-read before every use.  It is one
@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session
 from newstrace.config import Settings, get_settings
 from newstrace.logging import get_logger
 from newstrace.models import EmbeddingRecord, ProjectionArtifact
-from newstrace.representations.embedder import from_blob
+from newstrace.representations.embedder import Embedder, from_blob
 from newstrace.representations.projection import load_projector
 from newstrace.representations.registry import latest_fit_version
 from newstrace.retrieval.exact import DenseRetriever
@@ -47,7 +47,7 @@ logger = get_logger(__name__)
 # The database is part of the key: one process can rebind the engine (tests
 # do, and so does anything pointed at a second corpus), and a matrix from the
 # previous database would otherwise be served for the new one.
-IndexKey = tuple[str, str, int | None, str | None]
+IndexKey = tuple[str, str, int | None, str | None, str | None, int | None]
 
 
 def _bind_key(session: Session) -> str:
@@ -69,23 +69,36 @@ _LOCK = threading.Lock()
 _STATS = {"hits": 0, "misses": 0, "extends": 0}
 
 
-def _filtered(stmt: Any, method: str, dimension: int | None, fit_version: str | None) -> Any:
+def _filtered(
+    stmt: Any,
+    method: str,
+    dimension: int | None,
+    fit_version: str | None,
+    model_name: str | None = None,
+) -> Any:
     stmt = stmt.where(EmbeddingRecord.method == method)
     if dimension is not None:
         stmt = stmt.where(EmbeddingRecord.dimension == dimension)
     if fit_version is not None:
         stmt = stmt.where(EmbeddingRecord.fit_version == fit_version)
+    if model_name is not None:
+        stmt = stmt.where(EmbeddingRecord.model_name == model_name)
     return stmt
 
 
 def _signature(
-    session: Session, method: str, dimension: int | None, fit_version: str | None
+    session: Session,
+    method: str,
+    dimension: int | None,
+    fit_version: str | None,
+    model_name: str | None = None,
 ) -> tuple[int, int]:
     stmt = _filtered(
         select(func.count(EmbeddingRecord.id), func.max(EmbeddingRecord.id)),
         method,
         dimension,
         fit_version,
+        model_name,
     )
     count, max_id = session.execute(stmt).one()
     return int(count or 0), int(max_id or 0)
@@ -98,8 +111,9 @@ def _load_rows(
     fit_version: str | None,
     *,
     after_record_id: int = 0,
+    model_name: str | None = None,
 ) -> tuple[list[int], list[Any], int, str]:
-    stmt = _filtered(select(EmbeddingRecord), method, dimension, fit_version)
+    stmt = _filtered(select(EmbeddingRecord), method, dimension, fit_version, model_name)
     if after_record_id:
         stmt = stmt.where(EmbeddingRecord.id > after_record_id)
     records = list(session.execute(stmt.order_by(EmbeddingRecord.id)).scalars())
@@ -110,7 +124,14 @@ def _load_rows(
     return ids, vectors, int(records[0].dimension), str(records[0].fit_version)
 
 
-def _projector_for(session: Session, method: str, fit_version: str) -> Any:
+def _projector_for(
+    session: Session,
+    method: str,
+    fit_version: str,
+    *,
+    embedder: Embedder | None = None,
+    dimension: int | None = None,
+) -> Any:
     """Load the saved projector for a stored representation, if there is one."""
     if method in ("full", "tfidf"):
         return None
@@ -122,11 +143,26 @@ def _projector_for(session: Session, method: str, fit_version: str) -> Any:
             "No saved projector for fit_version=%s; queries may be mis-scaled", fit_version
         )
         return None
+    if embedder is not None and (
+        artifact.source_model != embedder.name
+        or artifact.method != method
+        or artifact.dimension != dimension
+    ):
+        logger.warning("Incompatible projector metadata for fit_version=%s", fit_version)
+        return None
     path = Path(artifact.path)
     if not path.exists():
         logger.warning("Projector artifact missing on disk: %s", path)
         return None
-    return load_projector(path)
+    projector = load_projector(path)
+    if embedder is not None and (
+        projector.method != method
+        or projector.dimension != dimension
+        or getattr(getattr(projector, "model", None), "n_features_in_", None) != embedder.dimension
+    ):
+        logger.warning("Incompatible projector geometry for fit_version=%s", fit_version)
+        return None
+    return projector
 
 
 def get_index(
@@ -136,20 +172,39 @@ def get_index(
     dimension: int | None = None,
     fit_version: str | None = None,
     settings: Settings | None = None,
+    embedder: Embedder | None = None,
 ) -> DenseRetriever | None:
     """Return a ready-to-search index, building or extending it only if needed.
 
-    ``None`` means the representation has no stored vectors at all.
+    Passing the serving embedder scopes fit selection, signatures, rows and
+    cache entries to its model. Full vectors must also match its input width;
+    compressed vectors require a compatible saved query projector. ``None``
+    means no compatible representation is available. Omitting the embedder
+    retains the unscoped interface for callers supplying their own vectors.
     """
     settings = settings or get_settings()
+    model_name = embedder.name if embedder is not None else None
+    if method == "full" and embedder is not None:
+        if dimension is not None and dimension != embedder.dimension:
+            return None
+        dimension = embedder.dimension
     if fit_version is None:
         # Resolve before keying: two fits of the same (method, dimension) are
         # two coordinate systems, and an index must hold exactly one.
-        fit_version = latest_fit_version(session, method=method, dimension=dimension)
-    key: IndexKey = (_bind_key(session), method, dimension, fit_version)
+        fit_version = latest_fit_version(
+            session, method=method, dimension=dimension, model_name=model_name
+        )
+    key: IndexKey = (
+        _bind_key(session),
+        method,
+        dimension,
+        fit_version,
+        model_name,
+        embedder.dimension if embedder is not None else None,
+    )
 
     with _LOCK:
-        count, max_id = _signature(session, method, dimension, fit_version)
+        count, max_id = _signature(session, method, dimension, fit_version, model_name)
         if count == 0:
             _CACHE.pop(key, None)
             return None
@@ -163,7 +218,12 @@ def get_index(
         # Rows were only appended: grow the matrix instead of rebuilding it.
         if entry is not None and max_id > entry.max_record_id and count > entry.count:
             ids, vectors, _, _ = _load_rows(
-                session, method, dimension, fit_version, after_record_id=entry.max_record_id
+                session,
+                method,
+                dimension,
+                fit_version,
+                after_record_id=entry.max_record_id,
+                model_name=model_name,
             )
             if len(ids) == count - entry.count:
                 entry.retriever.extend(ids, np.vstack(vectors).astype(np.float32))
@@ -172,17 +232,29 @@ def get_index(
                 _CACHE.move_to_end(key)
                 return entry.retriever
 
-        ids, vectors, dim, resolved_fit = _load_rows(session, method, dimension, fit_version)
+        ids, vectors, dim, resolved_fit = _load_rows(
+            session, method, dimension, fit_version, model_name=model_name
+        )
         if not ids:
             _CACHE.pop(key, None)
             return None
 
+        projector = _projector_for(
+            session,
+            method,
+            resolved_fit,
+            embedder=embedder,
+            dimension=dim,
+        )
+        if embedder is not None and method != "full" and projector is None:
+            return None
         matrix = np.vstack(vectors).astype(np.float32)
         retriever = DenseRetriever(
             ids,
             matrix,
             method=method,
-            projector=_projector_for(session, method, resolved_fit),
+            projector=projector,
+            embedder=embedder,
         )
         _CACHE[key] = _Entry(retriever, count, max_id, dim, resolved_fit)
         _CACHE.move_to_end(key)
@@ -222,6 +294,7 @@ def describe() -> list[dict[str, Any]]:
         return [
             {
                 "method": key[1],
+                "model_name": key[4],
                 "dimension": entry.dimension,
                 "fit_version": entry.fit_version,
                 "vectors": len(entry.retriever.article_ids),
