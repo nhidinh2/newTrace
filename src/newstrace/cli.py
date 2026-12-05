@@ -66,6 +66,34 @@ def topics() -> None:
     console.print(table)
 
 
+@app.command("refresh-claims")
+def refresh_claims(
+    story_id: Annotated[
+        int | None, typer.Option("--story-id", min=1, help="Only refresh this story")
+    ] = None,
+) -> None:
+    """Re-extract stored claim evidence with current comparison rules, without embedding."""
+    from sqlalchemy import select
+
+    from newstrace.claims.evidence import persist_claims
+    from newstrace.models import StoryCluster
+    from newstrace.stories import load_story
+
+    with session_scope() as session:
+        stmt = select(StoryCluster.id).order_by(StoryCluster.id)
+        if story_id is not None:
+            stmt = stmt.where(StoryCluster.id == story_id)
+        ids = list(session.scalars(stmt))
+        if story_id is not None and not ids:
+            raise typer.BadParameter(f"story {story_id} not found", param_hint="--story-id")
+        claims = 0
+        for sid in ids:
+            bundle = load_story(session, sid)
+            if bundle is not None:
+                claims += len(persist_claims(session, sid, bundle.articles))
+        console.print(f"Refreshed {claims} claim groups across {len(ids)} stories.")
+
+
 @app.command()
 def ingest(
     source: Annotated[str, typer.Option(help="fixtures | gdelt | rss")] = "gdelt",

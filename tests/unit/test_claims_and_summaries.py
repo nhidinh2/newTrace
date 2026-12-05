@@ -91,7 +91,7 @@ def test_quantities_groups_values_by_unit() -> None:
         "Meridian Semiconductor said the plant will cost $4.2 billion and employ 1,800 people."
     )[0]
     units = quantities(claim)
-    assert units["billion"] == {4.2}
+    assert units["dollars (unspecified)"] == {4_200_000_000}
     assert units["jobs"] == {1800.0}
 
 
