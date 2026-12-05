@@ -14,11 +14,12 @@ trustworthy.  Copied or syndicated text is never counted as confirmation.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from newstrace.claims.extract import ExtractedClaim
+from newstrace.claims.quantities import format_quantity, literal_quantities
 from newstrace.utils import jaccard, tokenize
 
 SIMILARITY_THRESHOLD = 0.55
@@ -27,21 +28,6 @@ CONFLICT_MIN_SHARED_ENTITIES = 1
 NEGATION_MIN_SIMILARITY = 0.75
 CONFLICT_MIN_FRAME_OVERLAP = 0.45
 CONFLICT_MIN_ENTITY_AGREEMENT = 0.5
-
-_QUANTITY = re.compile(
-    r"(?:\$|€|£)?\s?(\d[\d,]*(?:\.\d+)?)\s*(percent|%|billion|million|trillion|bn|jobs|"
-    r"gigawatts?|people|positions)?",
-    re.IGNORECASE,
-)
-
-_UNIT_ALIASES = {
-    "%": "percent",
-    "bn": "billion",
-    "gigawatt": "gigawatts",
-    "position": "jobs",
-    "positions": "jobs",
-    "people": "jobs",
-}
 
 
 @dataclass
@@ -81,9 +67,8 @@ class ClaimGroup:
 
         Two tests, both deliberately conservative:
 
-        * the same *unit* is given different values (``$4.2 billion`` versus
-          ``$3.8 billion``) -- comparing bare numbers would treat a year and a
-          dollar figure as a contradiction;
+        * the same dimension and currency have disjoint literal values after
+          scale normalization (``$4.2 billion`` versus ``$3,800 million``);
         * one occurrence negates what another asserts, and the two are near
           paraphrases. Without the similarity floor, an incidental "did not
           respond to a request for comment" flips the whole group to disputed.
@@ -92,17 +77,15 @@ class ClaimGroup:
         if len(independent) < 2:
             return False
 
-        by_unit: dict[str, set[float]] = {}
-        for occurrence in independent:
-            for unit, values in quantities(occurrence.claim).items():
-                if unit in by_unit and by_unit[unit].isdisjoint(values):
+        measured = [(o, quantities(o.claim)) for o in independent]
+        for i, (left, left_q) in enumerate(measured):
+            for right, right_q in measured[i + 1 :]:
+                if any(left_q[unit].isdisjoint(right_q[unit]) for unit in left_q.keys() & right_q):
                     return True
-                by_unit.setdefault(unit, set()).update(values)
-
-        for i, left in enumerate(independent):
-            for right in independent[i + 1 :]:
                 if left.claim.is_negated == right.claim.is_negated:
                     continue
+                if left_q and right_q and left_q.keys().isdisjoint(right_q):
+                    continue  # negating euros does not deny a dollar amount
                 if claim_similarity(left.claim, right.claim) >= NEGATION_MIN_SIMILARITY:
                     return True
         return False
@@ -114,25 +97,9 @@ class ClaimGroup:
         return round(max(0.0, min(1.0, base + bonus - (0.1 if hedged else 0.0))), 3)
 
 
-def quantities(claim: ExtractedClaim) -> dict[str, set[float]]:
-    """Map a unit ("percent", "billion", ...) to the values asserted with it.
-
-    Comparing bare numbers across sentences produces nonsense conflicts -- a year
-    is not a dollar figure -- so a disagreement is only considered when two
-    passages state *different values for the same unit*.
-    """
-    out: dict[str, set[float]] = {}
-    for match in _QUANTITY.finditer(claim.text):
-        raw, unit = match.group(1), (match.group(2) or "").lower()
-        if not unit:
-            continue
-        unit = _UNIT_ALIASES.get(unit, unit)
-        try:
-            value = float(raw.replace(",", ""))
-        except ValueError:
-            continue
-        out.setdefault(unit, set()).add(value)
-    return out
+def quantities(claim: ExtractedClaim) -> dict[str, set[Decimal]]:
+    """Map canonical dimensions/currencies to exact, scale-normalized literals."""
+    return literal_quantities(claim.text)
 
 
 def claim_similarity(a: ExtractedClaim, b: ExtractedClaim) -> float:
@@ -170,10 +137,10 @@ def frame_overlap(a: ExtractedClaim, b: ExtractedClaim) -> float:
     return jaccard(frame(a), frame(b))
 
 
-def _denied_value(negated: ExtractedClaim, asserted: ExtractedClaim) -> tuple[str, float] | None:
+def _denied_value(negated: ExtractedClaim, asserted: ExtractedClaim) -> tuple[str, Decimal] | None:
     """Return a (unit, value) the negated passage repeats from the asserted one."""
     negated_q, asserted_q = quantities(negated), quantities(asserted)
-    for unit in set(negated_q) & set(asserted_q):
+    for unit in sorted(set(negated_q) & set(asserted_q)):
         shared_values = negated_q[unit] & asserted_q[unit]
         if shared_values:
             return unit, sorted(shared_values)[0]
@@ -196,8 +163,8 @@ def find_conflicts(
       71.4 percent"). This is the strongest available signal and needs no
       lexical-similarity guess.
     * **different_values_for_same_unit** -- both passages assert, give different
-      values for the same unit, and are otherwise the same sentence frame. The
-      frame test is what stops two genuinely different facts about one company
+      normalized values for the same dimension/currency, with the same sentence
+      frame. The frame test stops two different facts about one company
       ($1.7bn for one plant, $5.9bn for another) from being called a
       contradiction.
 
@@ -225,7 +192,8 @@ def find_conflicts(
                             left,
                             right,
                             "denied_value",
-                            f"one source denies {value:g} {unit} that another asserts",
+                            f"one source denies {format_quantity(value)} {unit} "
+                            "that another asserts",
                         )
                     )
                 continue
@@ -250,7 +218,8 @@ def find_conflicts(
                             left,
                             right,
                             "different_values_for_same_unit",
-                            f"{sorted(left_q[unit])} vs {sorted(right_q[unit])} ({unit})",
+                            f"{', '.join(map(format_quantity, sorted(left_q[unit])))} vs "
+                            f"{', '.join(map(format_quantity, sorted(right_q[unit])))} ({unit})",
                         )
                     )
                     break

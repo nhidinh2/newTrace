@@ -82,7 +82,7 @@ def persist_claims(
         stored.append(claim)
 
         known = {
-            (e.article_id, e.excerpt_start)
+            (e.article_id, e.excerpt_start): e
             for e in session.execute(
                 select(ClaimEvidence).where(ClaimEvidence.claim_id == claim.id)
             ).scalars()
@@ -90,6 +90,11 @@ def persist_claims(
         for occurrence in group.occurrences:
             key = (occurrence.article_id, occurrence.claim.start)
             if key in known:
+                # A later source or a corrected comparison rule can change a
+                # group's interpretation. Keep evidence identity/provenance,
+                # but refresh derived labels on every extraction pass.
+                known[key].stance = stance_for(group, occurrence)
+                known[key].confidence = occurrence.claim.confidence
                 continue
             session.add(
                 ClaimEvidence(

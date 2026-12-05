@@ -112,10 +112,17 @@ class ExtractiveSummarizer:
         seen_tokens: list[set[str]] = []
 
         def add(statement: SummaryStatement) -> None:
-            """Append a statement unless it repeats one already in the summary."""
+            """Deduplicate wording while preserving a later disagreement label."""
             tokens = token_set(statement.text)
-            if any(jaccard(tokens, prior) > 0.7 for prior in seen_tokens):
-                return
+            matching = [i for i, prior in enumerate(seen_tokens) if jaccard(tokens, prior) > 0.7]
+            if matching:
+                if not statement.is_disputed or any(statements[i].is_disputed for i in matching):
+                    return
+                # Novelty is emitted first; its same wording must not suppress
+                # a subsequently detected, cited disagreement between sources.
+                for i in reversed(matching):
+                    del statements[i]
+                    del seen_tokens[i]
             seen_tokens.append(tokens)
             statements.append(statement)
 
@@ -249,6 +256,9 @@ class ExtractiveSummarizer:
                 "Statements are quoted from the retrieved reporting; nothing is generated.",
                 "Agreement between sources is not evidence of truth, and copied or "
                 "syndicated articles are excluded from independent-source counts.",
+                "Numerical comparisons normalize explicit currencies, scales and units; "
+                "unknown currencies, bounds and ranges are not resolved. Literal differences "
+                "are review signals, not proof of contradiction or error.",
             ],
         )
         return drop_uncited(summary)

@@ -72,6 +72,36 @@ a centroid or a source count.
 signal and `retrieval/explain.py` renders it. There is no publisher-reputation
 term anywhere, because it could not be explained or justified.
 
+**Numeric claim comparison preserves dimensions.** `claims/quantities.py`
+extracts a bounded English grammar of exact decimal literals. Currency symbols
+and codes retain currency identity (USD, EUR, GBP, CAD, AUD); unspecified dollars
+stay separate. Explicit thousand/million/billion/trillion and `bn` use the
+short scale. Power values normalize to watts, jobs/positions/people retain the
+existing shared count unit, and percent differs from percentage points.
+Bare numbers, unknown units, simple numeric ranges and recognized approximation
+or bound qualifiers are omitted rather than assigned an invented dimension.
+No exchange rates, float equality tolerance or uncertainty estimates are used.
+
+`ClaimGroup.is_conflicting` compares individual non-duplicate occurrences
+pairwise so an aggregate union of values cannot hide a disjoint pair depending
+on input order. Cross-group comparison retains the existing entity/frame gates
+and uses the same canonical units, including for denied amounts. Dimensions do
+not identify semantic roles: dates, denominators, multiple quantities in one
+sentence, rounded reporting and accounting basis still need human review.
+An absent comparable value is unknown, not agreement or contradiction.
+
+`persist_claims` refreshes matched evidence's derived stance/confidence without
+replacing its identity, excerpts or provenance. `newstrace refresh-claims`
+exposes this pass for one story or all stories without loading an embedder or
+changing memberships, and commits atomically. It follows the existing
+extraction/group limits and does not prune historical groups or passages, so it
+is a reclassification pass rather than a historical rebuild. Read-only claims
+endpoints do not silently migrate old labels. The extractive summary promotes
+a cited disagreement over earlier similar novelty text; the existing Streamlit
+Summary renderer consumes that same object and displays its comparison caveat.
+Pairwise comparison is quadratic in occurrences per group; no speed or accuracy
+benchmark is implied by these deterministic regression cases.
+
 **Fitting is chronological.** Projectors and the clustering threshold are fitted
 on the earliest 60% / next 20% of articles; the final numbers come from the last
 20%. `ChronologicalSplit.assert_no_leakage` is called before every experiment.

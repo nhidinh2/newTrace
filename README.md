@@ -294,6 +294,37 @@ Python 3.11+, SQLite/SQLAlchemy, FastAPI, Streamlit, sentence-transformers,
 NumPy/scikit-learn, NetworkX. CPU-only by default; LLM summaries are optional
 and off (`LLM_PROVIDER=none`) — the default summaries are extractive.
 
+### Numerical evidence comparison
+
+Claim comparison keeps currencies and measurement dimensions separate and
+normalizes explicit scales with exact decimal arithmetic. For example,
+`USD 4.2 billion` and `US$4,200 million` are the same literal amount;
+`US$3,800 million` can trigger a disagreement for the same sentence frame.
+EUR and USD are never converted, bare `$` is not assumed to mean USD, and
+percentages are distinct from percentage points. Negative signs are retained.
+Simple ranges, approximate amounts, bounds and unqualified numbers are skipped.
+
+These are review signals: matching units do not establish matching dates,
+scope, accounting basis or truth. “Repeated” still describes lexical claim
+grouping; it does not certify that uncomparable quantities agree. The Summary
+view and summary API retain cited disagreements even when their wording also
+appears among new developments.
+
+Existing saved evidence labels are refreshed when a story is indexed again.
+To apply the current rules immediately, without embedding or reclustering:
+
+```bash
+scripts/run.sh newstrace refresh-claims --story-id 12  # one existing story
+scripts/run.sh newstrace refresh-claims               # all stored stories
+```
+
+This re-extracts available story text, updates matching evidence stances and
+confidence, and adds newly extracted groups/passages. Existing evidence IDs
+and provenance are preserved; historical groups/passages are not deleted.
+The entire command runs in one transaction. Summaries use current rules on
+each read; `GET /stories/{id}/claims` reads stored within-group labels, while
+cross-group disagreements appear in `POST /summaries/story/{id}`.
+
 ## What it does not do
 
 It reports **agreement, provenance, duplication and source diversity**. It is
