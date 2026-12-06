@@ -90,7 +90,11 @@ def test_trimming_the_corpus_keeps_every_judged_document(tmp_path: Path) -> None
     assert len(dataset) < 32
 
 
-def test_sweep_produces_one_row_per_configuration(tmp_path: Path) -> None:
+def test_sweep_produces_one_row_per_configuration(tmp_path: Path, monkeypatch) -> None:
+    from newstrace.evaluation import retrieval
+
+    # Force chunking within each four-query replicate in the real BEIR path.
+    monkeypatch.setattr(retrieval, "_BOOTSTRAP_MAX_DRAW_ELEMENTS", 3)
     _write_dataset(tmp_path)
     config = BeirConfig(
         dataset="mini",
@@ -113,6 +117,8 @@ def test_sweep_produces_one_row_per_configuration(tmp_path: Path) -> None:
     # Every non-baseline row carries a paired interval against `full`.
     for row in metrics["results"][1:]:
         assert "ndcg_at_10_delta" in row["intervals"]
+        assert row["intervals"]["ndcg_at_10_delta"]["n"] == 4
+    assert metrics["results"][0]["intervals"]["ndcg_at_10"]["n"] == 4
 
 
 def test_render_table_includes_the_intervals(tmp_path: Path) -> None:

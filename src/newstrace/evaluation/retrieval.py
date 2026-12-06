@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from numbers import Integral
 
 import numpy as np
 
@@ -191,6 +192,43 @@ def evaluate_rankings(
 BOOTSTRAP_METRICS = ("recall_at_10", "ndcg_at_10", "mrr", "topk_overlap_at_10")
 BOOTSTRAP_ITERATIONS = 2000
 BOOTSTRAP_CONFIDENCE = 0.95
+# Each temporary index array and gathered float64 array holds at most this
+# many elements (~4 MiB combined), independent of the query/resample counts.
+_BOOTSTRAP_MAX_DRAW_ELEMENTS = 262_144
+
+
+def _validate_bootstrap_controls(iterations: int, confidence: float) -> None:
+    if isinstance(iterations, bool) or not isinstance(iterations, Integral) or iterations <= 0:
+        raise ValueError("iterations must be a positive integer")
+    if not np.isfinite(confidence) or not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be finite and strictly between 0 and 1")
+
+
+def _bootstrap_means(array: np.ndarray, *, iterations: int, seed: int) -> np.ndarray:
+    """Consume the original row-major draw stream in bounded temporary arrays."""
+    rng = np.random.default_rng(seed)
+    means = np.empty(iterations, dtype=float)
+    n = array.size
+    budget = _BOOTSTRAP_MAX_DRAW_ELEMENTS
+    if n <= budget:
+        batch_size = max(1, budget // n)
+        for start in range(0, iterations, batch_size):
+            stop = min(start + batch_size, iterations)
+            draws = rng.integers(0, n, size=(stop - start, n))
+            means[start:stop] = array[draws].mean(axis=1)
+            # Release before allocating the next batch's indices.
+            del draws
+    else:
+        # Even a single replicate may exceed the budget. Keep drawing from the
+        # entire population with replacement, accumulating that replicate only.
+        for replicate in range(iterations):
+            total = 0.0
+            for start in range(0, n, budget):
+                draws = rng.integers(0, n, size=min(budget, n - start))
+                total += float(array[draws].sum())
+                del draws
+            means[replicate] = total / n
+    return means
 
 
 def bootstrap_mean_ci(
@@ -205,16 +243,21 @@ def bootstrap_mean_ci(
     Seeded, so the interval is reproducible for a fixed per-query file.  A
     single observation has no spread to resample, so its interval collapses to
     the point estimate rather than pretending to precision it does not have.
+
+    Temporary draws are bounded independently of population size. Splitting a
+    very large replicate changes only floating-point summation order, not its
+    sampled observations. Runtime remains O(iterations * len(values)).
     """
-    array = np.asarray([float(v) for v in values], dtype=float)
+    _validate_bootstrap_controls(iterations, confidence)
+    array = np.asarray(values, dtype=float)
+    if array.ndim != 1 or not np.isfinite(array).all():
+        raise ValueError("values must be a finite one-dimensional sequence")
     if array.size == 0:
         return {"mean": 0.0, "lo": 0.0, "hi": 0.0, "n": 0.0}
     mean = float(array.mean())
     if array.size == 1:
         return {"mean": mean, "lo": mean, "hi": mean, "n": 1.0}
-    rng = np.random.default_rng(seed)
-    draws = rng.integers(0, array.size, size=(int(iterations), array.size))
-    means = array[draws].mean(axis=1)
+    means = _bootstrap_means(array, iterations=iterations, seed=seed)
     tail = (1.0 - confidence) / 2.0 * 100.0
     return {
         "mean": mean,
@@ -239,6 +282,7 @@ def paired_bootstrap_delta_ci(
     it is the interval that answers "is this method worse than full?".
     ``crosses_zero`` is 1.0 when the interval admits no difference.
     """
+    _validate_bootstrap_controls(iterations, confidence)
     a = np.asarray([float(v) for v in values], dtype=float)
     b = np.asarray([float(v) for v in baseline_values], dtype=float)
     if a.size == 0 or a.size != b.size:
@@ -263,6 +307,7 @@ def bootstrap_intervals(
     ``rows`` are the per-query dicts returned by :func:`evaluate_rankings`.
     Deltas are computed only over queries present in both row sets.
     """
+    _validate_bootstrap_controls(iterations, confidence)
     out: dict[str, dict[str, float]] = {}
     for metric in metrics:
         values = [float(r[metric]) for r in rows if metric in r]  # type: ignore[arg-type]

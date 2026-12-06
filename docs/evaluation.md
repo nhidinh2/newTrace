@@ -153,6 +153,24 @@ difference against the full-dimensional baseline. Pairing matters, because the
 same queries are easy or hard for every method; two independent intervals would
 be far wider and would hide differences that pairing exposes.
 
+Resampling uses bounded temporary arrays in both the live and BEIR sweeps.
+Each index array and gathered float64 array contains at most 262,144 elements
+(about 4 MiB combined), rather than allocating a `resamples × queries` matrix.
+For example, 2,000 resamples of 100,000 queries previously required roughly
+3.2 GB for those two arrays alone. Input observations and the vector of
+resample means still require O(queries + resamples) memory; this is not a cap
+on the whole experiment's memory. Runtime remains O(queries × resamples).
+
+The seed, draws with replacement, percentile calculation and paired-query
+protocol are unchanged. When one replicate itself exceeds the draw budget,
+its sampled values are summed in chunks; floating-point rounding can differ
+at machine precision. Repeating the same call remains deterministic. Positive
+integer resample counts, finite confidence strictly between zero and one, and
+finite one-dimensional observations are required, including for empty and
+single-observation calls. Empty inputs retain the existing zero/no-measurement
+result; one observation still has a collapsed interval. Historical artifacts
+are not rewritten by this implementation change.
+
 On the fixture corpus the paired intervals do separate some configurations:
 sparse_rp at d=32 loses 0.251 nDCG@10 with an interval of [-0.382, -0.119], and
 SVD at d=32 and d=64 sit clearly below full. On the live corpus nothing
