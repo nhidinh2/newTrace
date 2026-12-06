@@ -6,6 +6,8 @@ import json
 import socket
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
 import pytest
 from sqlalchemy.orm import Session
 
@@ -79,8 +81,12 @@ def test_offline_fixture_workflow(session: Session, _no_network: None) -> None:
 
 
 def test_offline_experiment_writes_reproducible_artifacts(
-    session: Session, tmp_path: Path, _no_network: None
+    session: Session, tmp_path: Path, _no_network: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from newstrace.evaluation import retrieval
+
+    # Force sub-replicate chunks through dense, lexical and PageRank evaluation.
+    monkeypatch.setattr(retrieval, "_BOOTSTRAP_MAX_DRAW_ELEMENTS", 3)
     run_ingestion(session, IngestOptions(source="fixtures", index=True))
     config = ExperimentConfig(
         methods=["full", "gaussian_rp", "sparse_rp"],
@@ -116,6 +122,31 @@ def test_offline_experiment_writes_reproducible_artifacts(
         assert lo <= row["retrieval_ndcg_at_10"] <= hi
         if row["method"] != "full":
             assert "ci_ndcg_at_10_delta_lo" in row, "non-baseline rows need a paired delta"
+
+    # Independently replay the saved per-query observations with the original
+    # all-at-once calculation: memory batching must not change reported CIs.
+    parquet = outdir / "per_query_metrics.parquet"
+    queries = (
+        pd.read_parquet(parquet)
+        if parquet.exists()
+        else pd.read_csv(outdir / "per_query_metrics.csv")
+    )
+    full = queries[queries.method == "full"].set_index("query")
+    for row in metrics["results"]:
+        group = queries[(queries.method == row["method"]) & (queries.dimension == row["dimension"])]
+        values = group.ndcg_at_10.to_numpy()
+        populations = [("ndcg_at_10", values)]
+        if row["method"] != "full":
+            populations.append(
+                ("ndcg_at_10_delta", values - full.loc[group["query"], "ndcg_at_10"].to_numpy())
+            )
+        for key, observations in populations:
+            rng = np.random.default_rng(config.seed)
+            draws = rng.integers(0, len(observations), size=(2000, len(observations)))
+            lo, hi = np.percentile(observations[draws].mean(axis=1), [2.5, 97.5])
+            # Flat report fields are rounded to four decimal places.
+            assert row[f"ci_{key}_lo"] == pytest.approx(round(float(lo), 4))
+            assert row[f"ci_{key}_hi"] == pytest.approx(round(float(hi), 4))
 
     environment = json.loads((outdir / "environment.json").read_text(encoding="utf-8"))
     assert environment["random_seed"] == 549
