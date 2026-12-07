@@ -15,6 +15,7 @@ from newstrace.api.serializers import (
 )
 from newstrace.claims.evidence import load_claims
 from newstrace.db import get_db
+from newstrace.provenance import StoryProvenance, story_provenance
 from newstrace.schemas import (
     ClaimsResponse,
     StoryDetailResponse,
@@ -24,6 +25,14 @@ from newstrace.schemas import (
 from newstrace.stories import build_timeline, list_stories, load_story
 
 router = APIRouter(tags=["stories"])
+
+
+@router.get("/stories/{story_id}/provenance", response_model=StoryProvenance)
+def get_provenance(story_id: int, session: Session = Depends(get_db)) -> StoryProvenance:
+    bundle = load_story(session, story_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"story {story_id} not found")
+    return story_provenance(session, bundle)
 
 
 @router.get("/stories", response_model=list[StorySummaryResponse])

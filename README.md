@@ -282,6 +282,26 @@ The BEIR and clustering-benchmark downloads are the only networked steps in
 this repository, and both are opt-in. `nfcorpus` and `arguana` are the same
 flag away; running them would turn one benchmark result into a pattern.
 
+## Inspecting copy provenance
+
+Open a story's **Sources** tab to inspect its recorded near-duplicate links.
+The view shows copy/resolution counts, the largest resolved copy families,
+and a filterable report table with detection rules, similarity scores, direct
+parents and resolved references. Select a report to follow its recorded chain
+through linked articles. Publication times remain missing when unknown.
+
+`GET /stories/{story_id}/provenance` exposes the same read-only audit, including
+outside-story parent context and explicit missing-parent, cycle, outside-story
+and unflagged-link states. No embedding model or re-indexing is needed.
+
+A resolved reference is a report not marked as a copy, **not a verified
+original**. Detection scores are similarities, not calibrated probabilities;
+links do not establish authorship, publication order, source independence or
+truth. Resolution stops at the story boundary. The chart counts copied reports
+and excludes unresolved links; the path preview shows at most 25 reports while
+the table retains the full resolution result. Existing source accounting is
+unchanged, and the audit never edits links or repairs stored data.
+
 ## How it works
 
 ```
