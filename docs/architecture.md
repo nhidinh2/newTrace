@@ -111,6 +111,52 @@ conditional on a platform wheel, and the interesting part -- the recall
 against exact retrieval, and how it trades against the compression arm -- is
 not in the library.
 
+## Recorded copy provenance
+
+`provenance.story_provenance(session, bundle)` is a shared read service for the
+story Sources view and `GET /stories/{story_id}/provenance`. It inspects stored
+`is_near_duplicate`, `duplicate_of_article_id`, `duplicate_reason` and
+`duplicate_similarity` values. It neither reruns detection nor changes source
+counts, assignments or evidence. A missing story returns 404; an empty story
+returns an empty audit. Model initialization is not required.
+
+The response has one `entries` row per story report, ordered by article ID,
+and `articles` snapshots of all story reports followed by known direct outside
+parents (each set ordered by ID). Outside snapshots have `in_story=false` and
+are excluded from all totals. `article_count`, `marked_copy_count`,
+`resolved_copy_count` and `unresolved_copy_count` cover the whole story,
+regardless of UI filters. Families contain only resolved copies, ordered by
+descending copy count and then reference ID; two references from the same
+domain remain separate families.
+
+Resolution follows flagged copies through in-story links. A report with no
+copy flag and no parent resolves to itself (`not_marked_duplicate`, zero
+links); descendants are `resolved`, with its ID and the number of links.
+Other terminal states are `missing_parent` (null or absent target),
+`outside_story` (known target outside this population), `cycle`, and
+`unflagged_link` (a non-copy report has a parent). An unresolved state propagates
+to copies leading into it, with null reference and link count. A non-copy
+unflagged-link row is visible in the table but does not enter copy totals.
+Outside ancestors are never fetched, even when a boundary parent has its own
+link back into the story. Resolution therefore describes this story's recorded
+population, not global syndication ancestry.
+
+Resolution is iterative and memoized, using O(n) state for n story reports;
+sorting output takes O(n log n). Unique outside-parent IDs are fetched in
+batches of 400, adding ceil(m/400) SELECTs for m such IDs, with no per-report
+relationship loads. The existing story loader still loads the whole story;
+the response and table are not paginated. The chart caps display at twelve
+families and a selected path preview caps at 25 reports. Preview truncation
+does not truncate the audit's resolution. Concurrent ingestion can change
+links between the story and boundary reads; this service does not provide a
+cross-query database snapshot or repair historical inconsistencies.
+
+The UI labels these as recorded detections. A resolved reference is not proof
+of an original author, and similarity scores are not calibrated probabilities.
+Neither graph connectivity nor distinct domains establish source independence,
+syndication direction, reliability or truth. Missing publication times stay
+missing. No benchmark accuracy or performance improvement is implied.
+
 ## Persistence
 
 SQLite via SQLAlchemy 2.x, with Alembic migrations in `migrations/`.

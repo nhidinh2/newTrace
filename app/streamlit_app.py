@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from newstrace import __version__
 from newstrace.claims.evidence import load_claims
@@ -23,11 +24,12 @@ from newstrace.db import create_all, session_scope
 from newstrace.ingestion.deduplicate import strip_site_suffix
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
+from newstrace.provenance import story_provenance, trace_copy_path
 from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
 from newstrace.search import SearchFilters, SearchRequest
 from newstrace.search import search as run_search
-from newstrace.stories import build_timeline, list_stories, load_story
+from newstrace.stories import StoryArticles, build_timeline, list_stories, load_story
 from newstrace.summarization.extractive import ExtractiveSummarizer
 from newstrace.utils import truncate
 
@@ -457,25 +459,179 @@ def page_story_detail() -> None:
                         )
 
         with tab_sources:
-            by_id = {a.id: a for a in bundle.articles}
-            rows = [
+            render_copy_provenance(session, bundle)
+
+
+def render_copy_provenance(session: Session, bundle: StoryArticles) -> None:
+    """Inspect stored copy links without changing source counts or assignments."""
+    audit = story_provenance(session, bundle)
+    nodes = {article.id: article for article in audit.articles}
+    statuses = {
+        "not_marked_duplicate": "Not marked as copy",
+        "resolved": "Resolved reference",
+        "outside_story": "Outside story",
+        "missing_parent": "Missing parent",
+        "cycle": "Cycle detected",
+        "unflagged_link": "Link without copy flag",
+    }
+    st.subheader("Recorded copy provenance")
+    st.caption(audit.note)
+    columns = st.columns(3)
+    columns[0].metric("Marked copies", audit.marked_copy_count)
+    columns[1].metric("Resolved copies", audit.resolved_copy_count)
+    columns[2].metric("Unresolved copies", audit.unresolved_copy_count)
+    if not audit.entries:
+        st.info("No reports in this story to inspect.")
+        return
+    if audit.families:
+        st.markdown("**Largest recorded copy families**")
+        chart_rows = [
+            {
+                "Reference": f"#{family.reference_article_id} · "
+                f"{nodes[family.reference_article_id].source_domain or 'Unknown domain'}",
+                "Copies": family.copy_count,
+                "Title": nodes[family.reference_article_id].title,
+            }
+            for family in audit.families[:12]
+        ]
+        st.vega_lite_chart(
+            pd.DataFrame(chart_rows),
+            {
+                "mark": {"type": "bar", "color": "#C9774F", "cornerRadiusEnd": 3},
+                "encoding": {
+                    "y": {
+                        "field": "Reference",
+                        "type": "nominal",
+                        "sort": None,
+                        "axis": {"title": None, "labelLimit": 210},
+                    },
+                    "x": {
+                        "field": "Copies",
+                        "type": "quantitative",
+                        "axis": {"title": "Marked copies", "tickMinStep": 1},
+                    },
+                    "tooltip": [
+                        {"field": "Reference"},
+                        {"field": "Title"},
+                        {"field": "Copies", "type": "quantitative"},
+                    ],
+                },
+                "height": max(180, len(chart_rows) * 36 + 100),
+            },
+            width="stretch",
+        )
+        st.caption(
+            f"Showing {len(chart_rows)} of {len(audit.families)} resolved families. "
+            "Bars count copied reports, not source domains. Unresolved copies are excluded."
+        )
+    else:
+        st.info("No copy chains resolve to a report not marked as a copy inside this story.")
+
+    view = st.selectbox(
+        "Show reports",
+        ["All reports", "Marked copies", "Unresolved copies"],
+        key=f"provenance_filter_{bundle.story.id}",
+    )
+    st.caption("Metrics and copy families cover the full story; filters change the table.")
+    entries = [
+        entry
+        for entry in audit.entries
+        if view == "All reports"
+        or (
+            nodes[entry.article_id].is_near_duplicate
+            and (view == "Marked copies" or entry.status != "resolved")
+        )
+    ]
+    rows = []
+    for entry in entries:
+        article = nodes[entry.article_id]
+        parent = nodes.get(article.duplicate_of_article_id)
+        reference = nodes.get(entry.reference_article_id)
+        rows.append(
+            {
+                "Report ID": article.id,
+                "Domain": article.source_domain or "Unknown domain",
+                "Published": fmt_time(article.published_at),
+                "Marked copy": article.is_near_duplicate,
+                "Status": statuses[entry.status],
+                "Parent ID": article.duplicate_of_article_id,
+                "Parent domain": parent.source_domain if parent else None,
+                "Detection rule": article.duplicate_reason,
+                "Similarity": article.duplicate_similarity,
+                "Reference ID": entry.reference_article_id,
+                "Reference domain": reference.source_domain if reference else None,
+                "Links to reference": entry.link_count,
+                "Title": article.title,
+                "URL": article.url,
+            }
+        )
+    if not rows:
+        st.info("No reports match this provenance filter.")
+        return
+    st.dataframe(
+        pd.DataFrame(rows).astype(
+            {"Parent ID": "Int64", "Reference ID": "Int64", "Links to reference": "Int64"}
+        ),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "URL": st.column_config.LinkColumn("Report link"),
+            "Similarity": st.column_config.NumberColumn(format="%.4f"),
+        },
+    )
+    ids = [entry.article_id for entry in entries]
+    key = f"provenance_article_{bundle.story.id}"
+    if st.session_state.get(key) not in ids:
+        st.session_state[key] = ids[0]
+    selected = st.selectbox(
+        "Inspect a recorded chain",
+        ids,
+        key=key,
+        format_func=lambda article_id: (
+            f"#{article_id} · "
+            f"{nodes[article_id].source_domain or 'Unknown domain'} · {nodes[article_id].title}"
+        ),
+    )
+    path = trace_copy_path(audit, selected)
+    st.caption("Read top to bottom: each marked copy points to the next recorded reference.")
+    st.dataframe(
+        pd.DataFrame(
+            [
                 {
-                    "domain": a.source_domain,
-                    "published": fmt_time(a.published_at),
-                    "near_duplicate": bool(a.is_near_duplicate),
-                    # The domain it copies says more than the article's row id.
-                    "duplicate_of": (
-                        by_id[a.duplicate_of_article_id].source_domain
-                        if a.duplicate_of_article_id in by_id
-                        else ""
-                    ),
-                    "title": a.title,
-                    "url": a.url,
+                    "Step": step,
+                    "Report ID": article_id,
+                    "Domain": nodes[article_id].source_domain or "Unknown domain",
+                    "In story": nodes[article_id].in_story,
+                    "Published": fmt_time(nodes[article_id].published_at),
+                    "Detection rule": nodes[article_id].duplicate_reason,
+                    "Similarity": nodes[article_id].duplicate_similarity,
+                    "Title": nodes[article_id].title,
+                    "URL": nodes[article_id].url,
                 }
-                for a in bundle.sorted_by_time(include_duplicates=True)
+                for step, article_id in enumerate(path.article_ids, start=1)
             ]
-            frame = pd.DataFrame(rows)
-            st.dataframe(frame, width="stretch", column_config=column_config(frame))
+        ),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "URL": st.column_config.LinkColumn("Report link"),
+            "Similarity": st.column_config.NumberColumn(format="%.4f"),
+        },
+    )
+    stops = {
+        "reference": "Reached a report not marked as a copy; this is not a verified original.",
+        "outside_story": "Reached an outside-story reference. Its ancestors were not inspected.",
+        "missing_parent": "The recorded parent is missing or unset; the chain cannot be resolved.",
+        "cycle": f"Cycle detected: the chain points back to report #{path.next_article_id}.",
+        "unflagged_link": "A parent link exists without a copy flag; interpretation is unresolved.",
+        "limit": (
+            "Preview limited to 25 reports. Full-chain resolution is shown in the audit table."
+        ),
+    }
+    if path.stop in {"cycle", "missing_parent", "unflagged_link"}:
+        st.warning(stops[path.stop])
+    else:
+        st.info(stops[path.stop])
 
 
 def page_search() -> None:
