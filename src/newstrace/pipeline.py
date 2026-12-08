@@ -17,14 +17,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from newstrace.claims.evidence import persist_claims
-from newstrace.clustering.online import Assignment, OnlineClusterer
+from newstrace.clustering.online import Assignment, OnlineClusterer, publication_order_key
 from newstrace.config import Settings, get_settings
 from newstrace.logging import get_logger
 from newstrace.models import Article
 from newstrace.representations.embedder import from_blob, get_embedder
 from newstrace.representations.registry import ensure_embeddings
 from newstrace.stories import load_story
-from newstrace.utils import ensure_utc, utcnow
 
 logger = get_logger(__name__)
 
@@ -92,7 +91,7 @@ def index_articles(
     vector_by_article = {r.article_id: from_blob(r.vector_blob, r.dimension) for r in records}
 
     clusterer = OnlineClusterer(session, settings=settings, embedding_method="full")
-    ordered = sorted(articles, key=lambda a: (ensure_utc(a.published_at) or utcnow(), a.id))
+    ordered = sorted(articles, key=publication_order_key)
     assignments: list[Assignment] = []
     for article in ordered:
         vector = vector_by_article.get(article.id)

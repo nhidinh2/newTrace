@@ -332,3 +332,13 @@ corroboration, and source counts do not establish truth. Full list in
 | Markov chains | PageRank as a stationary distribution | Convergence iterations, damping sensitivity |
 
 </details>
+
+### Reproducible story assignment
+
+Clustering breaks exact candidate-score ties by the smallest stored story ID.
+The indexing pipeline and batch clusterer use UTC publication time and article ID,
+placing undated reports last in article-ID order. Scores are not rounded to make
+ties. Duplicate links and existing assignments keep their precedence. This makes
+a fixed batch reproducible for the same stored IDs and starting state; it does
+not make streaming results independent of batch boundaries or infer missing dates.
+See [architecture](docs/architecture.md) for the remaining time-window limits.
