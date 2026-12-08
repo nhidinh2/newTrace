@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 from numpy.typing import NDArray
@@ -88,6 +88,16 @@ class Assignment:
 
 def content_tokens(text: str) -> set[str]:
     return {t for t in token_set(text) if t not in STOP_TITLE_TOKENS and len(t) > 2}
+
+
+def publication_order_key(article: Article) -> tuple[bool, datetime, int]:
+    """Dated reports in UTC/ID order, followed by undated reports in ID order.
+
+    Missing publication times are not replaced by a changing wall-clock value.
+    This orders a fixed batch; it does not infer when an undated report appeared.
+    """
+    published = ensure_utc(article.published_at)
+    return (published is None, published or datetime.min.replace(tzinfo=UTC), article.id)
 
 
 def combined_score(
@@ -286,7 +296,7 @@ class OnlineClusterer:
         cluster.updated_at = utcnow()
 
     def assign(self, article: Article, vector: Vector) -> Assignment:
-        """Assign one article to the best candidate story, or create a new one."""
+        """Assign to the highest score, breaking exact ties by smallest story ID."""
         existing = (
             self.session.execute(
                 select(ClusterMembership).where(ClusterMembership.article_id == article.id)
@@ -319,7 +329,9 @@ class OnlineClusterer:
         features = self.article_features(article)
         for cluster in self.candidate_clusters(article.published_at, article.topic):
             score = self.score(article, vector, cluster, features=features)
-            if score > best_score:
+            if score > best_score or (
+                score == best_score and best_cluster is not None and cluster.id < best_cluster.id
+            ):
                 best_cluster, best_score = cluster, score
 
         if best_cluster is not None and best_score >= self.threshold:
@@ -355,10 +367,10 @@ class OnlineClusterer:
     def assign_many(
         self, articles: Sequence[Article], vectors: NDArray[np.float32]
     ) -> list[Assignment]:
-        """Assign a batch in publication order (streaming semantics)."""
+        """Assign in UTC/ID order, undated last; vectors keep their input alignment."""
         order = sorted(
             range(len(articles)),
-            key=lambda i: (ensure_utc(articles[i].published_at) or utcnow(), articles[i].id),
+            key=lambda i: publication_order_key(articles[i]),
         )
         assignments: list[Assignment] = []
         for i in order:

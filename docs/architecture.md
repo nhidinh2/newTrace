@@ -64,6 +64,21 @@ centroids incrementally, so memory grows with live clusters rather than with
 articles seen. Near-duplicates follow the article they duplicate and never move
 a centroid or a source count.
 
+For fixed persisted IDs, exact score ties select the smallest story ID, including
+scores tied by the [0, 1] clamp. No rounding or tolerance groups nearby scores:
+a strictly higher score still wins. Thresholds and duplicate-parent links retain
+precedence. Both batch assignment and the shared indexing pipeline process dated
+reports by UTC publication time then article ID, followed by undated reports by
+article ID. Missing times are never invented for sorting. This makes a fixed
+batch independent of its input order, including vector-row alignment.
+
+This is a deterministic tie policy, not evidence that an older story is more
+relevant. Streaming clustering remains sensitive to batch boundaries, persisted
+IDs, prior centroid state and arrival order across calls. An undated report's
+candidate window still uses the current time. Existing assignments are retained;
+no historical memberships or benchmark measurements are rewritten. Re-evaluate
+labelled clustering quality before making quality claims about a replay.
+
 **Duplicates are preserved, never deleted.** They stay queryable, carry
 `duplicate_of_article_id` and a reason, and are excluded from
 `distinct_domain_count`, independent-source counts and default search results.
