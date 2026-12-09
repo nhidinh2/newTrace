@@ -2,22 +2,34 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from newstrace import __version__
 from newstrace.config import get_llm_settings, get_settings
 from newstrace.db import get_db
+from newstrace.embedding_coverage import embedding_coverage
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, StoryCluster
 from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
 from newstrace.retrieval import fulltext
 from newstrace.retrieval.index import cache_stats, describe
-from newstrace.schemas import HealthResponse
+from newstrace.schemas import EmbeddingCoverageResponse, HealthResponse
 
 router = APIRouter(tags=["system"])
+
+
+@router.get("/health/embeddings", response_model=EmbeddingCoverageResponse)
+def embeddings(
+    limit: int = Query(25, ge=1, le=200),
+    offset: int = Query(0, ge=0, lt=2**63),
+    session: Session = Depends(get_db),
+) -> EmbeddingCoverageResponse:
+    return embedding_coverage(
+        session, embedder=get_embedder(get_settings()), limit=limit, offset=offset
+    )
 
 
 @router.get("/health", response_model=HealthResponse)

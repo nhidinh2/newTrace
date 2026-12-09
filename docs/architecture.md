@@ -42,6 +42,7 @@ flowchart TD
 | `summarization/` | Grounded extractive summaries; optional LLM adapter |
 | `evaluation/` | Metrics, chronological split, threshold tuning, the compression, approximate-retrieval and BEIR runners, reports |
 | `stories.py`, `search.py`, `pipeline.py` | Service layer shared by every entry point |
+| `embedding_coverage.py` | Aggregate encoder coverage and paged stored-vector inventory |
 
 ## Design decisions
 
@@ -57,6 +58,40 @@ across the two backends, so the clustering threshold is stored per backend
 keyed by `(article, model, method, dimension, fit_version)`. Compressed
 representations are additional rows, so several representations coexist and
 search can switch between them at query time.
+
+**Embedding coverage describes stored data.** `embedding_coverage.py` supplies
+Health and `GET /health/embeddings`. Callers resolve the actual encoder through
+the existing cached `get_embedder(settings)` (which may initialize the configured
+model or fall back); the audit itself never encodes, decodes vectors, loads
+projectors or builds retrieval indexes. Three SELECTs resolve the newest full
+fit by record ID for the encoder's model name and dimension, aggregate whole
+population counts, and return a bounded inventory page. This is a query budget,
+not a speed benchmark: SQL still scans/aggregates stored populations. Python
+memory is bounded by the requested page (1–200 groups), not vector volume.
+
+Correlated EXISTS expressions count each report once despite overlapping
+models, methods and historical fits. Matching full vectors require the selected
+fit, model and dimension and an inline payload of `dimension * 4` bytes. Missing,
+empty and wrong-size blobs, including path-only records, do not satisfy that
+check. A partial or damaged newest fit is shown rather than silently unioned
+with older fits. The three chart categories partition stored reports into
+matching full vectors, uncovered reports with other records, and reports with
+no records. Copies remain in all denominators and have separate coverage counts.
+
+The inventory groups by `(model_name, method, dimension, fit_version)`, ordered
+by that entire key, with report counts and missing/wrong-size payload counts.
+Its groups overlap in article identity and must not be summed as independent
+reports. Totals and group counts cover the full corpus even on empty or
+out-of-range pages; offsets are nonnegative signed-64-bit integers. UI page-size
+changes reset pagination, shrinking inventories clamp it, and disappearing rows
+produce a refresh message. Separate queries are live reads, not snapshot isolation.
+
+Model names are declarations, not weight/preprocessing hashes. Byte length does
+not detect NaNs, zero vectors, stale text or mislabeled weights. Compression
+inventory does not establish projector availability or compatibility. The audit
+does not certify serving eligibility: retrieval still applies its own index,
+fit and request filters. No historical records are repaired and no retrieval
+quality or accuracy is inferred from coverage.
 
 **Clustering is single-pass and windowed.** `OnlineClusterer` only compares an
 incoming article against clusters active in the recent window, and updates

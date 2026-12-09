@@ -39,6 +39,47 @@ class HealthResponse(BaseModel):
     full_text_index: bool = False
 
 
+class EmbeddingCoverageTotals(BaseModel):
+    article_count: int
+    duplicate_count: int
+    matching_full_count: int
+    matching_duplicate_count: int
+    missing_full_count: int
+    uncovered_with_records_count: int
+    no_vector_count: int
+    stored_vector_count: int
+
+
+class EmbeddingRepresentationCoverage(BaseModel):
+    model_name: str
+    method: str
+    dimension: int
+    fit_version: str
+    article_count: int
+    invalid_size_count: int
+
+
+class EmbeddingCoverageResponse(BaseModel):
+    model_name: str
+    dimension: int
+    full_fit_version: str | None
+    totals: EmbeddingCoverageTotals
+    representation_count: int
+    representations: list[EmbeddingRepresentationCoverage]
+    limit: int
+    offset: int
+    note: str = (
+        "Full coverage counts distinct stored articles, including detected copies, "
+        "with the actual encoder's model name and dimension, the newest matching full fit "
+        "(by record ID), and an inline float32 payload of the expected byte length. "
+        "Matching metadata and size are not a guarantee of valid values, current text, "
+        "identical model weights, search inclusion or retrieval quality. Compressed rows "
+        "are inventory only: projectors are not checked or loaded. Path-only vectors "
+        "do not satisfy the inline-size check. Totals cover the whole corpus; inventory "
+        "groups must not be summed as independent articles. Reads may change during ingestion."
+    )
+
+
 class TopicResponse(BaseModel):
     key: str
     display_name: str
@@ -250,6 +291,9 @@ __all__ = [
     "ArticleResponse",
     "ClaimResponse",
     "ClaimsResponse",
+    "EmbeddingCoverageResponse",
+    "EmbeddingCoverageTotals",
+    "EmbeddingRepresentationCoverage",
     "Evidence",
     "ExperimentRequest",
     "ExperimentResponse",
