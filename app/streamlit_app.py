@@ -20,6 +20,7 @@ from newstrace import __version__
 from newstrace.claims.evidence import load_claims
 from newstrace.config import get_llm_settings, get_settings, load_topics
 from newstrace.db import create_all, session_scope
+from newstrace.embedding_coverage import embedding_coverage
 from newstrace.ingestion.deduplicate import strip_site_suffix
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
@@ -638,6 +639,124 @@ def page_experiments() -> None:
             st.markdown(report.read_text(encoding="utf-8"))
 
 
+def render_embedding_coverage(session, embedder) -> None:
+    st.subheader("Embedding coverage")
+    size = st.selectbox("Representations per page", [10, 25, 50], index=1, key="embedding_size")
+    if st.session_state.get("_embedding_size") != size:
+        st.session_state["embedding_page"] = 1
+    st.session_state["_embedding_size"] = size
+    page = int(st.session_state.get("embedding_page", 1))
+    audit = embedding_coverage(session, embedder=embedder, limit=size, offset=(page - 1) * size)
+    totals = audit.totals
+    st.caption(
+        f"Actual encoder: {audit.model_name} · {audit.dimension} dimensions · "
+        f"Full fit: {audit.full_fit_version or '(none)'}. "
+        "The actual encoder can differ from the configured model after automatic fallback."
+    )
+    cols = st.columns(3)
+    cols[0].metric(
+        "Matching full vectors", f"{totals.matching_full_count} / {totals.article_count}"
+    )
+    cols[1].metric("Missing matching full", totals.missing_full_count)
+    cols[2].metric("No vector records", totals.no_vector_count)
+    st.caption(
+        f"Detected copies covered: {totals.matching_duplicate_count} / {totals.duplicate_count}. "
+        f"{totals.stored_vector_count} stored vector records across "
+        f"{audit.representation_count} model / method / dimension / fit groups."
+    )
+    if not totals.article_count:
+        st.info("No stored reports to audit. Ingest reports to inspect embedding coverage.")
+    else:
+        if totals.missing_full_count:
+            st.warning(
+                "Some reports lack a matching full vector in the selected fit. "
+                "Confirm the intended encoder before indexing more reports. "
+                "BM25 or TF-IDF can search stored text while you investigate."
+            )
+        chart = pd.DataFrame(
+            {
+                "Coverage": ["Matching full fit", "Other records only", "No vector records"],
+                "Reports": [
+                    totals.matching_full_count,
+                    totals.uncovered_with_records_count,
+                    totals.no_vector_count,
+                ],
+            }
+        )
+        st.vega_lite_chart(
+            chart,
+            {
+                "mark": {"type": "bar", "color": "#C9774F"},
+                "height": 170,
+                "encoding": {
+                    "y": {
+                        "field": "Coverage",
+                        "type": "nominal",
+                        "sort": None,
+                        "axis": {"title": None, "labelLimit": 200},
+                    },
+                    "x": {
+                        "field": "Reports",
+                        "type": "quantitative",
+                        "axis": {"title": "Stored reports, including copies", "tickMinStep": 1},
+                    },
+                    "tooltip": [
+                        {"field": "Coverage", "type": "nominal"},
+                        {"field": "Reports", "type": "quantitative", "format": "d"},
+                    ],
+                },
+            },
+            width="stretch",
+        )
+    st.caption(audit.note)
+    if not audit.representation_count:
+        st.info("No stored vector representations. Coverage does not initialize an index.")
+        return
+    pages = max(1, (audit.representation_count + size - 1) // size)
+    if page > pages:
+        page = pages
+        st.session_state["embedding_page"] = page
+        audit = embedding_coverage(session, embedder=embedder, limit=size, offset=(page - 1) * size)
+    selected = st.number_input(
+        "Representation page", min_value=1, max_value=pages, step=1, key="embedding_page"
+    )
+    if selected != page:
+        audit = embedding_coverage(
+            session, embedder=embedder, limit=size, offset=(selected - 1) * size
+        )
+    if not audit.representations:
+        st.info("Embedding inventory changed while reading. Refresh to inspect the current page.")
+        return
+    frame = pd.DataFrame(
+        [
+            {
+                "Model": row.model_name,
+                "Method": method_label(row.method),
+                "Dimensions": row.dimension,
+                "Fit": row.fit_version,
+                "Reports": row.article_count,
+                "Bad payloads": row.invalid_size_count,
+            }
+            for row in audit.representations
+        ]
+    )
+    st.caption(
+        f"Representations {(selected - 1) * size + 1}–"
+        f"{(selected - 1) * size + len(frame)} of {audit.representation_count}. "
+        "Ordered by model, method, dimension and fit. Pages are live views."
+    )
+    st.dataframe(
+        frame,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Bad payloads": st.column_config.NumberColumn(
+                help="Missing inline float32 payloads or payloads with an incorrect byte length."
+            )
+        },
+    )
+
+
 def page_health() -> None:
     st.header("Health")
     settings = get_settings()
@@ -679,16 +798,7 @@ def page_health() -> None:
         )
         st.dataframe(settings_frame, width="stretch", hide_index=True)
 
-        st.subheader("Stored representations")
-        reps_frame = pd.DataFrame(available_representations(session))
-        if "method" in reps_frame.columns:
-            reps_frame["method"] = reps_frame["method"].map(method_label)
-        st.dataframe(
-            reps_frame,
-            width="stretch",
-            hide_index=True,
-            column_config=column_config(reps_frame),
-        )
+        render_embedding_coverage(session, embedder)
 
         st.subheader("Recent ingestion runs")
         runs = session.execute(

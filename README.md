@@ -72,6 +72,20 @@ make db && make backfill    # SimHash bands, title prefix tokens, FTS5 rows
 is also what CI runs on every push, alongside a job that replays this
 quickstart offline.
 
+Health → **Embedding coverage** compares stored reports with the actual encoder
+(including automatic hashing fallback). It shows matching full vectors, gaps,
+detected-copy coverage, and a paged inventory by model, method, dimension and
+fit. The same read-only audit is available at
+`GET /health/embeddings?limit=25&offset=0` (`limit`: 1–200).
+
+Coverage uses the newest full fit for that encoder's model name and dimension,
+plus the expected inline float32 byte length. Older fits are not combined to
+fill gaps. Matching metadata and size do not establish valid vector values,
+current text, search inclusion or retrieval quality; compressed rows are an
+inventory, without projector checks. Confirm the intended encoder before
+indexing more reports. BM25 and TF-IDF remain text-search options while
+investigating coverage. The audit does not rewrite vectors or build an index.
+
 ## Results
 
 From [`docs/experiments/live-30d`](docs/experiments/live-30d), a run committed
