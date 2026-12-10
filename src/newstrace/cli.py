@@ -100,6 +100,52 @@ def ingest(
 
 
 @app.command()
+def backfill_embeddings(
+    batch_size: Annotated[int, typer.Option(min=1, max=400)] = 100,
+    max_articles: Annotated[int | None, typer.Option(min=1, max=2**63 - 1)] = None,
+    after_id: Annotated[int, typer.Option(min=0, max=2**63 - 1)] = 0,
+    through_id: Annotated[int | None, typer.Option(min=0, max=2**63 - 1)] = None,
+    fit_version: Annotated[str | None, typer.Option(help="Existing full fit to resume")] = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Count gaps without encoding or writing vectors")
+    ] = False,
+) -> None:
+    """Fill absent full vectors in bounded batches; emit a JSON checkpoint.
+
+    Uses the actual encoder and newest matching fit. Preserves existing vectors,
+    story assignments and claims. Pause concurrent embedding writers while running.
+    """
+    from newstrace.db import get_session_factory
+    from newstrace.representations.backfill import BackfillError
+    from newstrace.representations.backfill import backfill_embeddings as run_backfill
+
+    try:
+        result = run_backfill(
+            get_session_factory(),
+            batch_size=batch_size,
+            max_articles=max_articles,
+            after_id=after_id,
+            through_id=through_id,
+            fit_version=fit_version,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    except BackfillError as exc:
+        console.print_json(
+            json.dumps(
+                {
+                    **exc.result.as_dict(),
+                    "error": str(exc),
+                    "error_type": type(exc.__cause__).__name__,
+                }
+            )
+        )
+        raise typer.Exit(code=1) from exc
+    console.print_json(json.dumps(result.as_dict()))
+
+
+@app.command()
 def search(
     query: Annotated[str, typer.Argument(help="Natural-language query")],
     top_k: Annotated[int, typer.Option("--top-k", help="Number of results")] = 10,
