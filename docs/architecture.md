@@ -58,6 +58,40 @@ keyed by `(article, model, method, dimension, fit_version)`. Compressed
 representations are additional rows, so several representations coexist and
 search can switch between them at query time.
 
+**Full-vector backfill has its own transaction boundary.**
+`representations/backfill.py` and `newstrace backfill-embeddings` fill absent full
+records without calling the indexing pipeline, clusterer, claim extractor or
+compressed-projector loader. The actual cached encoder supplies model name and
+width. Newest-fit lookup is scoped to both; an explicit existing fit can be
+pinned for resume, and `identity` is used when no full fit exists.
+
+A keyset scan freezes the upper article ID at startup. Each batch uses a fresh
+owned session, selects at most 400 article rows and their matching existing IDs,
+encodes only missing texts, validates the whole output shape and finite float32
+values, then commits atomically. Only after commit do counters and the last-ID
+checkpoint advance. Earlier successful batches survive a later encode, flush or
+commit failure. Concurrent uniqueness conflicts fail the batch rather than
+replace stored data. Pause other embedding writers; this is not a snapshot of
+article text or a distributed worker/locking system.
+
+Retained article/vector objects are bounded by batch size, while SQL still scans
+the selected population. Zero vectors from empty hashing inputs are allowed.
+The result includes actual model, dimension, preprocessing version, selected
+fit, fixed upper ID, last successful ID, scanned/present/missing/written counts
+and window completion. Preview mode does no encoding or vector writes; the
+normal CLI bootstrap may create an absent database schema. Initialization may
+load/download the configured optional model, just as normal ingestion does.
+
+Only absence is repaired: existing null, wrong-size, nonfinite, stale-text or
+wrong-preprocessing rows under the same identity remain untouched and count as
+already present. The operation does not certify coverage, values or relevance.
+Resume requires unchanged database and encoder/preprocessing settings; rerun
+from zero if they change. Appending rows invalidates this process's full index
+cache; other processes detect appended rows through their ordinary signatures.
+Compressed fits and all story/evidence state remain intact, but appending to the
+selected full fit changes its document population. Readers must still scope
+vectors to the intended model/dimension/fit.
+
 **Clustering is single-pass and windowed.** `OnlineClusterer` only compares an
 incoming article against clusters active in the recent window, and updates
 centroids incrementally, so memory grows with live clusters rather than with
