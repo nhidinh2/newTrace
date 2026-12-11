@@ -180,7 +180,8 @@ Clustering had the same problem as retrieval: its only score came from 135
 fixture articles labelled for this repository. The production clusterer now
 also replays a public news stream with human story labels, the English test
 split of Miranda et al. (EMNLP 2018): 8,726 articles in 222 stories, scored
-with the paper's own pairwise F1 so its published rows compare directly
+with pairwise F1. Published rows provide reference context; protocol
+equivalence has not been verified
 ([`docs/experiments/cluster-bench`](docs/experiments/cluster-bench)):
 
 | System | pairwise F1 | P | R |
@@ -210,6 +211,13 @@ None of it is shipped. The time penalty is off by default and the live
 threshold stays at 0.88, because both depend on text length, and the median
 live article is 169 characters. Settling them needs live articles labelled by
 story, which is the next step.
+
+Clustering benchmark inputs are validated before encoding: tuned runs reject
+shared dev/test document IDs, including beyond any requested stream prefix.
+New JSON and Markdown artifacts record file/stream SHA-256 fingerprints and
+population counts. Truncated runs omit published reference rows; full local
+runs label them as context rather than verified reproductions. See
+[the benchmark audit contract](docs/evaluation.md#auditing-the-story-clustering-benchmark).
 
 ## Serving the index
 

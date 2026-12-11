@@ -391,3 +391,42 @@ labels to measure it against, so the live report's clustering table is empty
 rather than filled with the system grading its own homework.
 
 See [limitations](limitations.md) for what the data itself does not cover.
+
+## Auditing the story-clustering benchmark
+
+`python scripts/run_cluster_bench.py --data-dir data/cluster_bench` validates
+both local splits before initializing the encoder or replaying the stream.
+For the selected language, IDs and cluster labels must be nonempty strings or
+integers (integer `1` and string `"1"` share an identity). Booleans, nulls and
+floating labels are rejected. Dates must parse as `YYYY-MM-DD HH:MM:SS` in UTC;
+optional title, text and source fields accept strings or null. Duplicate IDs
+within either language split and shared dev/test IDs stop a tuned run with a
+filename/record diagnostic or an overlap count. Checks include records beyond
+`--max-documents`; the limit must be positive and still selects a chronological
+prefix, never a sample. `--no-tune` reads only test and explicitly records that
+the dev/test check was not performed. Validation errors exit 1 before creating
+result artifacts.
+
+New `metrics.json` files contain `dataset.input_audit` for each consumed split:
+file SHA-256, total file records, selected-language population, selected count,
+actual truncation flag, and a versioned selected-stream SHA-256. The file hash
+uses the same bytes that were parsed. Stream fingerprint v1 hashes a UTF-8 JSON
+array in publication-time/document-ID order, with sorted keys, no extra JSON
+whitespace, and non-ASCII characters preserved. Each object contains `doc_id`,
+`title`, `text`, `published_at` (UTC ISO format), `source` and `cluster` after
+loader normalization. Hashing is incremental and does not materialize a second
+serialized corpus. Thus file formatting/order changes alter the file hash but
+leave the stream hash stable; changes to normalized consumed text or labels alter both.
+`results.md` renders the hashes and population counts from those same metrics.
+Historical artifacts remain unchanged and still render without the audit.
+
+When either selected-language split is actually truncated, published reference
+rows are omitted and the report says it is a prefix run. A limit above the
+population does not mark it as truncated. Full local streams retain published
+rows in a separate reference table, with no claim of verified protocol
+equivalence. These hashes identify local inputs, not an authenticated upstream
+release or verified human annotation. Disjoint IDs cannot detect identical
+text under different IDs or guarantee disjoint stories, publishers or time
+periods. Per-file reads are not a simultaneous snapshot; fingerprints do not
+identify model weights, software dependencies or an entire experiment environment.
+Synthetic regression tests check these contracts, not clustering quality.

@@ -71,8 +71,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         metrics = run_cluster_bench(config, settings=settings)
-    except FileNotFoundError as exc:
-        console.print(f"[red]{exc}[/red]")
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(str(exc), style="red", markup=False)
         return 1
 
     root = Path(args.artifacts_dir or settings.resolve(settings.artifacts_dir))

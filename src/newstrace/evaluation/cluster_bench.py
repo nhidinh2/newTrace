@@ -14,8 +14,9 @@ record carries a title, body, timestamp, source and a gold story label, so the
 stream can be replayed in publication order exactly as live ingestion sees it.
 
 The paper tunes its threshold on the dev split and reports pairwise F1 on the
-test split, per language; this harness does the same, so its numbers sit next
-to the published ones in :data:`PUBLISHED_EN`. Nothing here touches the
+test split, per language. This harness offers the same metric, with published
+rows in :data:`PUBLISHED_EN` as reference context rather than a verified protocol
+reproduction. Prefix runs omit those rows. Nothing here touches the
 NewsTrace database: each run clusters into a throwaway in-memory SQLite.
 
 Files are read from ``<data_dir>/dataset.{dev,test}.json`` (a JSON list of
@@ -27,6 +28,7 @@ networked step.
 from __future__ import annotations
 
 import ftplib
+import hashlib
 import json
 import time
 from collections import Counter
@@ -143,35 +145,113 @@ def download(
     return target
 
 
-def load_split(
+@dataclass
+class _LoadedSplit:
+    documents: list[BenchDocument]
+    all_ids: set[str]
+    audit: dict[str, Any]
+
+
+def _identifier(value: Any, *, context: str) -> str:
+    # Preserve string IDs exactly; do not silently map null/bool/floats to labels.
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError(f"{context} must be a non-empty string or integer")
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f"{context} must be a non-empty string or integer")
+    return str(value)
+
+
+def _load_split(
     config: ClusterBenchConfig, split: str, settings: Settings | None = None
-) -> list[BenchDocument]:
-    """Read one split for one language, in stream (publication) order."""
+) -> _LoadedSplit:
+    limit = config.max_documents
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("max_documents must be a positive integer or None")
     path = data_path(config, settings) / f"dataset.{split}.json"
     if not path.exists():
         raise FileNotFoundError(
             f"{path} not found. Run `python scripts/run_cluster_bench.py --download` "
             "first (this step needs the network)."
         )
-    records = json.loads(path.read_text(encoding="utf-8"))
-    documents = [
-        BenchDocument(
-            doc_id=str(r["id"]),
-            title=(r.get("title") or "").strip(),
-            text=(r.get("text") or "").strip(),
-            published_at=datetime.strptime(r["date"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC),
-            source=(r.get("source") or "unknown").strip() or "unknown",
-            cluster=str(r["cluster"]),
+    # Parse and hash the same read: a later file edit cannot change this run's audit.
+    raw = path.read_bytes()
+    try:
+        records = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(f"{path.name}: invalid JSON input") from exc
+    if not isinstance(records, list):
+        raise ValueError(f"{path.name}: expected a JSON list of records")
+    documents = []
+    seen: set[str] = set()
+    for row, record in enumerate(records, 1):
+        context = f"{path.name} record {row}"
+        if not isinstance(record, dict):
+            raise ValueError(f"{context}: expected an object")
+        if record.get("lang") != config.language:
+            continue
+        doc_id = _identifier(record.get("id"), context=f"{context} ID")
+        if doc_id in seen:
+            raise ValueError(f"{context}: duplicate document ID {doc_id!r}")
+        seen.add(doc_id)
+        cluster = _identifier(record.get("cluster"), context=f"{context} cluster")
+        for key in ("title", "text", "source"):
+            value = record.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{context}: {key} must be a string or null")
+        date = record.get("date")
+        if not isinstance(date, str):
+            raise ValueError(f"{context}: date must be YYYY-MM-DD HH:MM:SS")
+        try:
+            published = datetime.strptime(date, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        except ValueError as exc:
+            raise ValueError(f"{context}: date must be YYYY-MM-DD HH:MM:SS") from exc
+        documents.append(
+            BenchDocument(
+                doc_id=doc_id,
+                title=(record.get("title") or "").strip(),
+                text=(record.get("text") or "").strip(),
+                published_at=published,
+                source=(record.get("source") or "unknown").strip() or "unknown",
+                cluster=cluster,
+            )
         )
-        for r in records
-        if r.get("lang") == config.language
-    ]
     documents.sort(key=lambda d: (d.published_at, d.doc_id))
-    if config.max_documents:
-        # A prefix of the stream, not a sample: sampling would thin every story
-        # and make the clustering problem easier than the one being measured.
-        documents = documents[: config.max_documents]
-    return documents
+    total = len(documents)
+    if limit is not None:
+        documents = documents[:limit]
+    # Versioned canonical stream fingerprint includes labels and every consumed field.
+    stream_hash = hashlib.sha256(b"[")
+    for i, document in enumerate(documents):
+        if i:
+            stream_hash.update(b",")
+        canonical = {**asdict(document), "published_at": document.published_at.isoformat()}
+        stream_hash.update(
+            json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        )
+    stream_hash.update(b"]")
+    return _LoadedSplit(
+        documents,
+        seen,
+        {
+            "filename": path.name,
+            "file_sha256": hashlib.sha256(raw).hexdigest(),
+            "selected_stream_sha256": stream_hash.hexdigest(),
+            "stream_fingerprint_version": 1,
+            "records": len(records),
+            "language_documents": total,
+            "selected_documents": len(documents),
+            "truncated": len(documents) < total,
+        },
+    )
+
+
+def load_split(
+    config: ClusterBenchConfig, split: str, settings: Settings | None = None
+) -> list[BenchDocument]:
+    """Validate the full language split, then return a publication-ordered prefix."""
+    return _load_split(config, split, settings).documents
 
 
 def _embed(documents: Sequence[BenchDocument], embedder: Embedder) -> np.ndarray:
@@ -417,12 +497,26 @@ def run_cluster_bench(
     settings = settings or get_settings()
     config = config or ClusterBenchConfig()
     set_global_seed(config.seed)
-    embedder = get_embedder(settings)
-    shipped = default_threshold(settings)
-
-    test = load_split(config, "test", settings)
+    test_input = _load_split(config, "test", settings)
+    test = test_input.documents
     if not test:
         raise ValueError(f"no {config.language!r} documents in the test split")
+    dev_input = _load_split(config, "dev", settings) if config.tune else None
+    dev = dev_input.documents if dev_input else []
+    if dev_input is not None:
+        if not dev:
+            raise ValueError(f"no {config.language!r} documents in the dev split")
+        overlap = test_input.all_ids & dev_input.all_ids
+        if overlap:
+            example = min(overlap)
+            raise ValueError(
+                f"dev/test document ID overlap: {len(overlap)} shared IDs "
+                f"(example {example!r}); use disjoint splits before tuning"
+            )
+    inputs = {"test": test_input.audit, "dev": dev_input.audit if dev_input else None}
+    truncated = any(item and item["truncated"] for item in inputs.values())
+    embedder = get_embedder(settings)
+    shipped = default_threshold(settings)
     started = time.perf_counter()
     test_vectors = _embed(test, embedder)
     embed_seconds = time.perf_counter() - started
@@ -432,9 +526,7 @@ def run_cluster_bench(
     learned: LearnedWeights | None = None
     # setting name -> (fitted settings, dev sweep, selected threshold)
     variants: dict[str, tuple[Settings, list[dict[str, Any]], float]] = {}
-    dev: list[BenchDocument] = []
     if config.tune:
-        dev = load_split(config, "dev", settings)
         dev_vectors = _embed(dev, embedder)
         sweep, tuned = _sweep(dev, dev_vectors, settings, config, "shipped weights")
         if config.learn_weights:
@@ -477,8 +569,10 @@ def run_cluster_bench(
             "language": config.language,
             "test": _describe(test),
             "dev": _describe(dev) if dev else None,
-            "label_source": "human (Rupnik et al. 2016 / Miranda et al. 2018)",
+            "label_source": "expected human labels (Priberam-2018); local provenance unverified",
             "embedding_model": embedder.name,
+            "input_audit": inputs,
+            "split_id_check": "disjoint" if dev_input else "not_checked_no_tuning",
             "embed_seconds": round(embed_seconds, 2),
         },
         "config": config.as_dict(),
@@ -494,15 +588,23 @@ def run_cluster_bench(
         "results": results,
         "dev_sweep": sweep,
         "dev_sweep_learned": {name: v[1] for name, v in variants.items()},
-        "published": PUBLISHED_EN if config.language == "eng" else [],
+        "published": PUBLISHED_EN if config.language == "eng" and not truncated else [],
         "notes": [
-            "Pairwise P/R/F1 over all test documents of the language, as in Miranda et "
-            "al. (2018), so the published rows are directly comparable.",
+            (
+                "Prefix run: at least one language stream was truncated. Published "
+                "reference rows are omitted; this is not a full-split result."
+                if truncated
+                else "Full selected-language streams were consumed. Published rows are "
+                "reference context, not a verified reproduction of their protocol."
+            ),
+            "Input SHA-256 fingerprints identify the local bytes and ordered selected "
+            "streams, not an authenticated upstream release. ID checks do not detect "
+            "copied text under different IDs or establish story-disjoint splits.",
             "The published systems are supervised (an SVM ranker trained on the train "
             "split). NewsTrace fits a threshold on dev (dev-tuned), or blend weights "
             "and then a threshold (dev-learned*); nothing is fitted on test.",
-            "The embedder sees the headline and the start of the body only: "
-            "all-MiniLM-L6-v2 truncates input at 256 word pieces.",
+            "The embedder receives Article.body_text (headline and available excerpt/body); "
+            "the actual encoder's input limits apply.",
             "No confidence intervals: resampling stories does not give a clean "
             "bootstrap for pairwise metrics, and the paper reports none to compare with.",
         ],
@@ -533,11 +635,35 @@ def render_table(metrics: dict[str, Any]) -> str:
             f"{100 * row['pairwise_recall']:.1f} | {100 * row['bcubed_f1']:.1f} | "
             f"{int(row['predicted_clusters'])} |"
         )
+    if metrics.get("published"):
+        lines += [
+            "",
+            "Published reference context (protocol equivalence is not verified):",
+            "",
+            "| System | pairwise F1 | P | R |",
+            "| --- | ---: | ---: | ---: |",
+        ]
     for row in metrics.get("published", []):
         lines.append(
-            f"| {row['system']} | - | - | - | - | {row['f1']:.1f} | {row['precision']:.1f} | "
-            f"{row['recall']:.1f} | - | - |"
+            f"| {row['system']} | {row['f1']:.1f} | {row['precision']:.1f} | {row['recall']:.1f} |"
         )
+    inputs = dataset.get("input_audit") or {}
+    if inputs:
+        lines += [
+            "",
+            "Input audit (SHA-256; selected stream fingerprint v1):",
+            "",
+            "| Split | Language documents | Used | Prefix | File SHA-256 | Stream SHA-256 |",
+            "| --- | ---: | ---: | --- | --- | --- |",
+        ]
+        for split, audit in inputs.items():
+            if audit:
+                lines.append(
+                    f"| {split} | {audit['language_documents']} | {audit['selected_documents']} "
+                    f"| {'yes' if audit['truncated'] else 'no'} | `{audit['file_sha256']}` "
+                    f"| `{audit['selected_stream_sha256']}` |"
+                )
+        lines += ["", f"Dev/test ID check: {dataset.get('split_id_check', 'unknown')}."]
     sweeps = {"shipped weights": metrics.get("dev_sweep") or []}
     sweeps.update(metrics.get("dev_sweep_learned") or {})
     for label, sweep in sweeps.items():
