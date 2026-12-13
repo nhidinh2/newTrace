@@ -31,7 +31,7 @@ dependencies = [
 [project.optional-dependencies]
 embeddings = ["sentence-transformers>=3.0"]
 extraction = ["trafilatura>=1.9"]
-ui = ["streamlit>=1.36", "matplotlib>=3.8", "seaborn>=0.13"]
+ui = ["streamlit>=1.49", "matplotlib>=3.8", "seaborn>=0.13"]
 reports = ["matplotlib>=3.8", "seaborn>=0.13", "pyarrow>=16.0"]
 llm = ["anthropic>=0.34", "openai>=1.40"]
 # Documentation screenshots only; the app, tests and experiments never need a browser.

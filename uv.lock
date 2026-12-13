@@ -1963,7 +1963,7 @@ requires-dist = [
     { name = "seaborn", marker = "extra == 'ui'", specifier = ">=0.13" },
     { name = "sentence-transformers", marker = "extra == 'embeddings'", specifier = ">=3.0" },
     { name = "sqlalchemy", specifier = ">=2.0" },
-    { name = "streamlit", marker = "extra == 'ui'", specifier = ">=1.36" },
+    { name = "streamlit", marker = "extra == 'ui'", specifier = ">=1.49" },
     { name = "tldextract", specifier = ">=5.1" },
     { name = "trafilatura", marker = "extra == 'extraction'", specifier = ">=1.9" },
     { name = "typer", specifier = ">=0.12" },

@@ -72,6 +72,29 @@ make db && make backfill    # SimHash bands, title prefix tokens, FTS5 rows
 is also what CI runs on every push, alongside a job that replays this
 quickstart offline.
 
+## Take story evidence with you
+
+On a Story page, open **Export research dossier** and choose **Prepare downloads**.
+Download JSON for structured analysis or Markdown for a readable research note.
+Both include all current story reports and stored claims, exact evidence passages,
+original source links, timestamps, and recorded copy flags—even when a view hides
+some reports or claims. Preparation runs on demand and does not call a model.
+
+With `make api` running, the equivalent read-only downloads are:
+
+```bash
+curl -f 'http://127.0.0.1:8000/stories/1/export' -o story-1.json
+curl -f 'http://127.0.0.1:8000/stories/1/export?format=markdown' -o story-1.md
+```
+
+Replace `1` with an existing story ID. Reports referenced by stored evidence but
+outside that story are labelled and excluded from its counts. Missing source
+records remain explicit. Every export carries interpretation notes: copy flags
+and domain diversity do not verify source independence, stored stances and
+confidence do not establish truth, and publication order does not prove who
+reported first. This captures live database reads rather than an atomic snapshot
+or full-text archive. See [the dossier contract](docs/architecture.md#portable-story-research-dossiers).
+
 ## Results
 
 From [`docs/experiments/live-30d`](docs/experiments/live-30d), a run committed

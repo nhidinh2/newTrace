@@ -117,3 +117,53 @@ SQLite via SQLAlchemy 2.x, with Alembic migrations in `migrations/`.
 `IngestionRun` and `EvaluationRun` record configuration, seed, git commit,
 counts, failures and artifact paths, so any run can be traced back to the code
 and settings that produced it.
+
+## Portable story research dossiers
+
+`GET /stories/{story_id}/export` downloads a versioned JSON dossier;
+`?format=markdown` downloads its readable companion. Missing stories return 404
+and unsupported formats return 422. The Story page exposes the same service in
+**Export research dossier → Prepare downloads**. Both UI downloads share one
+capture time; another render clears them, and preparing again reads current
+committed data. Downloads do not rerun the page. The UI extra requires Streamlit
+1.49 or newer for the existing stretch-width tables. Preparation is explicit
+because large stories may contain many stored passages.
+
+`newstrace.dossier` reads recorded state without embedding, summarization, claim
+extraction, network calls, or database writes. The `newstrace.story-dossier.v1`
+JSON contract includes the application version, UTC capture time, current story
+report counts, source inventory, and every stored claim and evidence row. Report
+counts are recomputed from memberships rather than denormalized story counters.
+Distinct non-copy domains exclude missing domains and marked copies; they are a
+source-diversity proxy, not verified editorial independence. The export does not
+apply UI filters or the Claims tab's 30-claim display cap.
+
+Inventory order is story reports by UTC publication time (undated last), then
+referenced reports outside the story in the same order, with article IDs breaking
+ties. Claims and their evidence use ascending stored IDs. Evidence preserves the
+stored passage, extraction-time offsets, stance and heuristic confidence. Its
+`source_status` is `in_story`, `outside_story`, or `missing_article`. Outside
+references are included once in the article inventory, excluded from story
+counts, and never expanded recursively. Missing historical article references
+retain their evidence and IDs; normal enforced deletions cascade evidence away.
+Copy flags, direct parent IDs, detection rule and similarity remain inspectable;
+this export does not resolve copy chains or infer new contradictions.
+
+A cold API export performs four SELECTs: story metadata, report memberships,
+claims, and evidence left-joined with source articles through the story's claims.
+There are no per-claim queries or variable-sized ID lists. Preparing from the
+already loaded UI bundle needs the latter two reads. SQL work, hydrated objects,
+serialized output and Streamlit download memory grow with story/evidence volume;
+this is not a bounded-memory or streaming archive. The reads do not constitute
+an atomic database snapshot during concurrent ingestion.
+
+JSON preserves stored text and URLs; Markdown renders escaped literal text and
+only links HTTP(S) URLs. Fixed numeric filenames avoid using untrusted headlines
+in download headers. API downloads use `no-store` and `nosniff`. Neither format
+includes embedding payloads, credentials, arbitrary source-adapter metadata or
+raw ingestion payloads. Available article excerpts and stored claim passages do
+not constitute full-text backups or publisher archives. The included notes state
+these limits and explain why repetition, confidence, missing evidence and
+publication order cannot establish truth or original reporting. Deterministic
+serialization assumes the same capture time, database contents and application
+version; no external authenticity claim is made.

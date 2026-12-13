@@ -15,11 +15,13 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from newstrace import __version__
 from newstrace.claims.evidence import load_claims
 from newstrace.config import get_llm_settings, get_settings, load_topics
 from newstrace.db import create_all, session_scope
+from newstrace.dossier import build_dossier, dossier_json, dossier_markdown
 from newstrace.ingestion.deduplicate import strip_site_suffix
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
@@ -27,7 +29,7 @@ from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
 from newstrace.search import SearchFilters, SearchRequest
 from newstrace.search import search as run_search
-from newstrace.stories import build_timeline, list_stories, load_story
+from newstrace.stories import StoryArticles, build_timeline, list_stories, load_story
 from newstrace.summarization.extractive import ExtractiveSummarizer
 from newstrace.utils import truncate
 
@@ -299,6 +301,43 @@ def page_top_stories() -> None:
                     st.switch_page(STORY_PAGE)
 
 
+def render_dossier_export(session: Session, bundle: StoryArticles) -> None:
+    with st.popover("Export research dossier"):
+        st.caption(
+            "Download all current story reports and stored claim passages with source links, "
+            "timestamps and copy flags. Includes reports hidden by interface filters. "
+            "JSON preserves all fields; Markdown is a readable companion."
+        )
+        if st.button("Prepare downloads", key=f"dossier_prepare_{bundle.story.id}"):
+            dossier = build_dossier(session, bundle)
+            st.caption(
+                f"Prepared {dossier.exported_at.strftime('%Y-%m-%d %H:%M:%S UTC')} · "
+                f"{dossier.story.article_count} story reports · "
+                f"{len(dossier.claims)} stored claims. "
+                "Live database export; no models run. Heuristic labels do not establish truth "
+                "or verified source independence."
+            )
+            left, right = st.columns(2)
+            with left:
+                st.download_button(
+                    "Download JSON",
+                    dossier_json(dossier),
+                    file_name=f"story-{bundle.story.id}.json",
+                    mime="application/json",
+                    on_click="ignore",
+                    key=f"dossier_json_{bundle.story.id}",
+                )
+            with right:
+                st.download_button(
+                    "Download Markdown",
+                    dossier_markdown(dossier),
+                    file_name=f"story-{bundle.story.id}.md",
+                    mime="text/markdown",
+                    on_click="ignore",
+                    key=f"dossier_md_{bundle.story.id}",
+                )
+
+
 def page_story_detail() -> None:
     st.header("Story")
     with session_scope() as session:
@@ -365,6 +404,8 @@ def page_story_detail() -> None:
             f"{chips(sources, cap=10)}",
             unsafe_allow_html=True,
         )
+
+        render_dossier_export(session, bundle)
 
         tab_timeline, tab_summary, tab_claims, tab_sources = st.tabs(
             ["Timeline", "Grounded summary", "Claims", "Sources"]

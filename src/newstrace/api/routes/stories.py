@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from newstrace.api.serializers import (
@@ -15,6 +17,7 @@ from newstrace.api.serializers import (
 )
 from newstrace.claims.evidence import load_claims
 from newstrace.db import get_db
+from newstrace.dossier import StoryDossier, build_dossier, dossier_json, dossier_markdown
 from newstrace.schemas import (
     ClaimsResponse,
     StoryDetailResponse,
@@ -86,4 +89,32 @@ def get_claims(story_id: int, session: Session = Depends(get_db)) -> ClaimsRespo
     return ClaimsResponse(
         story_id=story_id,
         claims=[claim_to_schema(session, claim, evidence) for claim, evidence in claims],
+    )
+
+
+@router.get(
+    "/stories/{story_id}/export",
+    response_model=StoryDossier,
+    responses={200: {"content": {"text/markdown": {"schema": {"type": "string"}}}}},
+)
+def export_story(
+    story_id: int,
+    session: Session = Depends(get_db),
+    format: Literal["json", "markdown"] = "json",
+) -> Response:
+    """Download current story reports and recorded claim evidence without running models."""
+    bundle = load_story(session, story_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"story {story_id} not found")
+    dossier = build_dossier(session, bundle)
+    markdown = format == "markdown"
+    extension = "md" if markdown else "json"
+    return Response(
+        content=dossier_markdown(dossier) if markdown else dossier_json(dossier),
+        media_type="text/markdown" if markdown else "application/json",
+        headers={
+            "Content-Disposition": f"attachment; filename=story-{story_id}.{extension}",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
