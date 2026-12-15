@@ -25,6 +25,7 @@ from newstrace.representations.embedder import (
     get_embedder,
     to_blob,
 )
+from newstrace.representations.integrity import EmbeddingIntegrityError, embedding_problems
 
 logger = get_logger(__name__)
 
@@ -66,9 +67,15 @@ def ensure_embeddings(
     embedder: Embedder | None = None,
     settings: Settings | None = None,
 ) -> list[EmbeddingRecord]:
-    """Compute and store full-dimensional embeddings for articles that lack one."""
+    """Reuse valid identity rows or append missing full-dimensional embeddings.
+
+    Stale/damaged rows fail before encoding or writing this batch. Historical
+    fits and other dimensions are preserved; existing rows are never repaired.
+    """
     settings = settings or get_settings()
     embedder = embedder or get_embedder(settings)
+    if not articles:
+        return []
 
     existing = {
         record.article_id: record
@@ -77,9 +84,22 @@ def ensure_embeddings(
                 EmbeddingRecord.article_id.in_([a.id for a in articles]),
                 EmbeddingRecord.method == "full",
                 EmbeddingRecord.model_name == embedder.name,
+                EmbeddingRecord.dimension == embedder.dimension,
+                EmbeddingRecord.fit_version == FULL_FIT_VERSION,
             )
         ).scalars()
     }
+
+    for article in articles:
+        if record := existing.get(article.id):
+            problems, _ = embedding_problems(
+                record.vector_blob,
+                record.dimension,
+                record.cache_key,
+                cache_key(article.body_text, embedder.name, settings.preprocessing_version),
+            )
+            if problems:
+                raise EmbeddingIntegrityError(record.id, article.id, problems)
 
     pending = [a for a in articles if a.id not in existing]
     records: list[EmbeddingRecord] = [existing[a.id] for a in articles if a.id in existing]
@@ -87,7 +107,13 @@ def ensure_embeddings(
         return records
 
     texts = [a.body_text for a in pending]
-    vectors = embedder.encode(texts)
+    # Validate the entire result before adding any row: malformed encoders must
+    # not leave a partial batch that an ingestion error handler could commit.
+    vectors = np.asarray(embedder.encode(texts), dtype=np.float32)
+    if vectors.shape != (len(pending), embedder.dimension) or not np.isfinite(vectors).all():
+        raise ValueError(
+            f"Encoder output must be finite with shape ({len(pending)}, {embedder.dimension})"
+        )
     for article, text, vector in zip(pending, texts, vectors, strict=True):
         record = EmbeddingRecord(
             article_id=article.id,

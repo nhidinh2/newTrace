@@ -239,6 +239,28 @@ at most five).
 BM25 over SQLite's FTS5 is available as `--method bm25`, and is what the
 `entity` filter now uses instead of lowercasing every article body in Python.
 
+To inspect the full-vector cache after text corrections or preprocessing changes:
+
+```bash
+scripts/run.sh newstrace audit-embeddings --batch-size 200 --max-issues 25
+```
+
+The JSON report checks normalized-text/preprocessing fingerprints, inline
+float32 byte lengths and finite values for the actual encoder's `identity`
+fit. It includes record/article IDs, problem counts and bounded issue details.
+Exit status is 1 when invalid records are found, 0 otherwise; zero vectors
+are counted separately and remain valid. An empty scan does not establish
+article coverage. Other models, dimensions and historical/compressed fits
+are excluded. The command resolves the configured encoder but never encodes
+text, loads a retrieval index, initializes schema or repairs records.
+
+Indexing applies these same checks before reusing a cached vector, and rejects
+malformed encoder output before adding any vectors from the batch. Changed
+text or preprocessing raises an actionable error instead of silently reusing
+stale vectors. Existing vectors and research state are preserved; there is no
+automatic repair or story replay. Serving-time filtering and an explicit,
+reviewable repair workflow remain separate work.
+
 ## How the numbers are kept honest
 
 - **Chronological split, leakage-checked.** Projectors and the clustering

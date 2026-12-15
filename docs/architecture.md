@@ -58,6 +58,35 @@ keyed by `(article, model, method, dimension, fit_version)`. Compressed
 representations are additional rows, so several representations coexist and
 search can switch between them at query time.
 
+**Cache reuse checks both identity and payload.** `ensure_embeddings` selects
+only full `identity` records matching the actual encoder name and dimension.
+It compares their cache keys against the current normalized `Article.body_text`
+and preprocessing version, verifies inline float32 lengths, and rejects
+nonfinite values before encoding pending reports. An `EmbeddingIntegrityError`
+identifies the first invalid record and article. Zero vectors are valid;
+historical fits are preserved, and existing rows are never overwritten.
+New encoder output must have exactly the expected batch shape and finite
+float32 values before any embedding is added to the session. This prevents
+an indexing error handler from accidentally committing a partial vector batch.
+
+`newstrace audit-embeddings` exposes the same checks as a JSON diagnostic.
+It uses scalar-column keyset reads of 1–400 records and retains at most
+0–100 issue details (25 by default), while counting all problems. A record
+can have multiple problems, so problem totals need not equal invalid-record
+counts. Zero-vector counts describe finite payloads, including stale ones.
+The audit suppresses caller autoflush and skips CLI schema initialization;
+it performs no encoding, index loading or data repair. It inspects persisted
+rows, rather than caller-owned uncommitted edits.
+
+The scan freezes its upper record ID to exclude later inserts, but concurrent
+edits/deletes remain live reads rather than a snapshot. Python holds one
+page of text and blob payloads plus bounded diagnostics; individual payload
+sizes are not capped. Matching fingerprints/finite bytes do not verify
+model weights or retrieval quality. The audit covers only the active identity
+cache: it does not check missing article coverage, compressed fits or the
+serving path. Corrected text can also require separate claim, centroid and
+projector maintenance; no automatic repair/replay is implied.
+
 **Clustering is single-pass and windowed.** `OnlineClusterer` only compares an
 incoming article against clusters active in the recent window, and updates
 centroids incrementally, so memory grows with live clusters rather than with

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from typing import Annotated
 
 import typer
@@ -35,8 +36,12 @@ def _bootstrap() -> None:
 
 
 @app.callback()
-def main_callback() -> None:
+def main_callback(ctx: typer.Context) -> None:
     """Initialise logging, seeds and the database schema."""
+    if ctx.invoked_subcommand == "audit-embeddings":
+        # Diagnostics must not create/migrate tables in the database they inspect.
+        configure_logging(get_settings().log_level)
+        return
     _bootstrap()
 
 
@@ -51,6 +56,35 @@ def init_db() -> None:
     """Create database tables directly (Alembic is preferred for real deployments)."""
     create_all()
     console.print("[green]Database schema ready.[/green]")
+
+
+@app.command()
+def audit_embeddings(
+    batch_size: Annotated[int, typer.Option(min=1, max=400, help="Records per read")] = 200,
+    max_issues: Annotated[int, typer.Option(min=0, max=100, help="Maximum issue details")] = 25,
+) -> None:
+    """Check identity-cache text fingerprints and vector values; emit JSON.
+
+    Exit 1 means invalid records were found. Other models/fits and missing
+    article coverage are excluded. Existing vectors are never changed.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from newstrace.representations.integrity import audit_embeddings as run_audit
+
+    try:
+        with session_scope() as session:
+            report = run_audit(session, batch_size=batch_size, max_issues=max_issues)
+    except SQLAlchemyError as exc:
+        typer.echo(
+            "Could not read embedding records. Check database access and apply migrations "
+            "before auditing; the audit does not initialize schema.",
+            err=True,
+        )
+        raise typer.Exit(code=2) from exc
+    console.print_json(json.dumps(asdict(report)))
+    if report.invalid_records:
+        raise typer.Exit(code=1)
 
 
 @app.command()
