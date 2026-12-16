@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from newstrace.clustering.labeling import keyword_summary, split_sentences
 from newstrace.models import Article, ClusterMembership, StoryCluster
+from newstrace.novelty import SentenceNoveltyIndex
 from newstrace.utils import ensure_utc, jaccard, token_set, truncate
 
 UNKNOWN_PUBLICATION_TIME = datetime.max.replace(tzinfo=UTC)
@@ -135,7 +136,7 @@ def build_timeline(
     the earliest *available* report, not proof of who reported it first.
     """
     entries: list[TimelineEntry] = []
-    seen: list[set[str]] = []
+    novelty = SentenceNoveltyIndex(threshold=NOVELTY_THRESHOLD)
     ordered = sorted(
         bundle.articles,
         key=lambda a: (
@@ -152,9 +153,8 @@ def build_timeline(
         repeated: list[str] = []
         if not article.is_near_duplicate:
             for sentence in split_sentences(article.body_text):
-                if sentence_is_new(sentence, seen):
+                if novelty.accept(sentence):
                     new_sentences.append(truncate(sentence, 320))
-                    seen.append(token_set(sentence))
                 else:
                     repeated.append(truncate(sentence, 320))
         is_first = not article.is_near_duplicate and not first_independent_seen

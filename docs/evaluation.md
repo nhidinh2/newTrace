@@ -391,3 +391,44 @@ labels to measure it against, so the live report's clustering table is empty
 rather than filled with the system grading its own homework.
 
 See [limitations](limitations.md) for what the data itself does not cover.
+
+## Timeline performance diagnostic
+
+```bash
+scripts/run.sh python scripts/benchmark_timeline.py --reports 250 --repeats 3 --seed 549 > /tmp/newstrace-timeline.json
+```
+
+This offline diagnostic compares `build_timeline` with the frozen pre-index
+linear loop. It generates four sentences per report and checks every returned
+entry, including novelty labels, repeated sentences, dates and first-report
+flags. A mismatch aborts instead of producing a benchmark result. Timed and
+allocation runs are also checked against the reference output.
+
+Three deliberately different synthetic workloads expose the tradeoff:
+
+| Workload | Purpose |
+| --- | --- |
+| `sparse` | Distinct tokens in every sentence; measures skipping irrelevant history |
+| `common_heavy` | Seven shared and three unique tokens per sentence; accepted sentences overlap enough to defeat rare-token pruning |
+| `repeated` | Twenty distinct sentences repeated throughout the story; exercises early exits with few accepted sentences |
+
+Both implementations receive the same seeded article permutation and are warmed
+before timing. Execution order alternates across repeats. JSON records every
+wall-clock sample and its median; input creation, output checks and allocation
+tracing are outside those samples. Peak traced Python allocations are measured
+in separate runs, including returned entries and transient index state. The
+report includes Python/platform details, seed, counts and SHA-256 fingerprints
+for inputs, displayed sentence outputs and the measured source files. Output
+fingerprints identify the emitted labels; full entry equality is checked
+separately. Save stdout to keep actual results; no historical benchmark data is
+updated.
+
+This is a local synthetic microbenchmark, not an evaluation of news accuracy,
+source independence, retrieval quality, database latency or browser rendering.
+Tracemalloc does not measure process RSS. The index retains postings in addition
+to accepted token sets, so memory can increase even when runtime falls. Shared
+tokens can still force quadratic comparisons and indexing overhead. Use a
+representative, fixed story corpus and more repetitions before projecting a
+production speedup. The tests separately cover threshold boundaries, changing
+token frequencies, short and rejected sentences, duplicates, undated reports,
+truncation, API/CLI outputs, cited summaries and text edits between requests.

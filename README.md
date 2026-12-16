@@ -72,6 +72,26 @@ make db && make backfill    # SimHash bands, title prefix tokens, FTS5 rows
 is also what CI runs on every push, alongside a job that replays this
 quickstart offline.
 
+### Timeline performance
+
+Timeline novelty uses an exact token index shared by the Story page, timeline
+API, CLI and extractive summary. It preserves the existing Jaccard threshold
+and greedy sentence labels while skipping prior sentences that cannot match.
+The index is rebuilt per call, so later text edits are immediately visible.
+
+Run the offline diagnostic against the previous linear algorithm:
+
+```bash
+scripts/run.sh python scripts/benchmark_timeline.py --reports 250 --repeats 3 > /tmp/newstrace-timeline.json
+```
+
+It verifies complete timeline equivalence before reporting raw local timing
+samples and separately measured peak Python allocations for three synthetic
+workloads. The index uses extra memory; stories dominated by shared tokens can
+still require quadratic work and may run slower. These are synthetic cost
+measurements, not news-quality or production-latency results. See
+[`docs/evaluation.md`](docs/evaluation.md#timeline-performance-diagnostic).
+
 ## Results
 
 From [`docs/experiments/live-30d`](docs/experiments/live-30d), a run committed

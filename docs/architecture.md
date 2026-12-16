@@ -45,6 +45,34 @@ flowchart TD
 
 ## Design decisions
 
+**Timeline novelty has an exact per-build index.** `novelty.py` stores the token
+sets of accepted sentences and token-to-sentence postings. For a query of n
+tokens, any prior sentence at Jaccard threshold t must share at least t*n query
+tokens, because its union is at least n. Query tokens are probed in increasing
+posting frequency until the fraction left unprobed is strictly below t; every
+possible match must occur in the collected postings. A length-ratio bound skips
+impossible matches, then the original Jaccard function makes the final decision.
+Equality is repeated at the existing 0.6 threshold; no approximate index or
+floating-point tolerance changes the labels.
+
+Only accepted sentences with at least four distinct tokens enter the index.
+Rejected sentences and flagged near-duplicate reports do not suppress later
+novelty. Tokenization uses the full sentence before the existing display
+truncation. Publication ordering, undated reports, first-report flags and
+summary citations are unchanged. The public linear `sentence_is_new` helper
+remains available as a reference. Novelty is a lexical heuristic against earlier
+accepted sentences, not a claim of factual novelty, truth or source independence.
+
+The Story page, API, CLI and summary builder all use `build_timeline`. Each call
+owns and discards its index; no global cache, persistent state, schema change or
+cross-story reuse is involved. Index memory grows with accepted token
+occurrences, in addition to the existing output. Rare-token inputs avoid the
+all-pairs scan, but common-heavy inputs can still require quadratic comparisons
+and incur indexing overhead. The diagnostic in `scripts/benchmark_timeline.py`
+checks complete output equivalence against a frozen pre-index loop and measures
+both time and traced Python allocation costs; it does not establish a universal
+speedup.
+
 **Embeddings are pluggable, with a working default.** `sentence-transformers` is
 an optional extra. When it is missing, `build_embedder` falls back to a
 deterministic feature-hashing embedder so ingest, clustering, search and the
