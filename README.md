@@ -68,6 +68,43 @@ needs one pass to build them:
 make db && make backfill    # SimHash bands, title prefix tokens, FTS5 rows
 ```
 
+Fill missing full-dimensional embeddings after importing articles without indexing
+or changing the encoder, without replaying story assignments or claim extraction:
+
+```bash
+scripts/run.sh newstrace backfill-embeddings --dry-run
+scripts/run.sh newstrace backfill-embeddings --batch-size 100 --max-articles 1000
+# Resume using last_article_id, through_id and fit_version from the JSON report:
+scripts/run.sh newstrace backfill-embeddings --after-id 1000 --through-id 2500 --fit-version identity
+```
+
+The numbers above illustrate checkpoint fields; use the values returned for your
+database. The JSON identifies the **actual** encoder (including automatic hashing
+fallback), dimension and preprocessing version. Review those before writing;
+`--dry-run` initializes that encoder but never encodes text or writes vectors.
+Start the write run from zero after a preview; preview checkpoints only describe
+scanning. Only resume a write run with the same database, actual encoder and
+preprocessing settings.
+If those change, start again without `--after-id`.
+
+Each batch scans at most 400 articles in ID order and commits independently;
+`--max-articles` caps scanned articles, including already-present rows. The run
+freezes the highest article ID and newest full fit matching the actual model and
+dimension (or `identity` if none exists). Later arrivals wait for a fresh run.
+`complete` means that ID window was scanned, **not** that every stored vector is
+valid. `already_present` includes damaged or stale rows: this command only appends
+absent records and never repairs existing vectors. `missing` counts absent rows
+encountered; `written` counts committed new rows and stays zero in a preview.
+Copies are included. A failed batch rolls back and exits 1 with a JSON checkpoint;
+earlier batches remain committed, and retrying is idempotent.
+
+Pause concurrent embedding writers while running. Existing vectors, compressed
+fits, claims, story memberships and centroids are preserved; the selected full
+fit gains articles, so its population changes. The command does not rebuild
+projectors or change serving-model selection. In a mixed-model database, readers
+must select the matching model, dimension and fit. No retrieval-quality claim
+follows from completing a backfill.
+
 `make help` lists every target; `make check` runs lint, types and tests, which
 is also what CI runs on every push, alongside a job that replays this
 quickstart offline.
