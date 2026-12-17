@@ -59,9 +59,9 @@ class Settings(BaseSettings):
 
     near_duplicate_title_threshold: float = 0.9
     near_duplicate_window_hours: int = 96
-    # Candidates are now retrieved by SimHash band, so the cap is a guard
-    # against a pathological band collision rather than the sampling step it
-    # used to be. See newstrace.ingestion.deduplicate.DuplicateDetector.
+    # Cap eligible originals after time/copy filtering and shared-key ranking.
+    # Lower title thresholds require a window-scan fallback; either path can
+    # omit matches when its eligible pool exceeds this scoring budget.
     near_duplicate_max_candidates: int = 400
 
     # How many (method, dimension, fit_version) matrices the process keeps
