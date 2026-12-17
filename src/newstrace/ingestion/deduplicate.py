@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.orm import Session
 
 from newstrace.ingestion.normalize import NormalizedArticle
@@ -264,6 +264,16 @@ class DuplicateDetector:
         window_hours: int = 96,
         max_candidates: int = 400,
     ) -> None:
+        for name, value in (
+            ("title_threshold", title_threshold),
+            ("excerpt_threshold", excerpt_threshold),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be finite and between 0 and 1")
+        if window_hours < 0:
+            raise ValueError("window_hours must be nonnegative")
+        if max_candidates < 1:
+            raise ValueError("max_candidates must be positive")
         self.session = session
         self.title_threshold = title_threshold
         self.excerpt_threshold = excerpt_threshold
@@ -272,30 +282,49 @@ class DuplicateDetector:
         self.last_candidate_count = 0
 
     def _candidate_ids(self, article: NormalizedArticle) -> list[int]:
-        """Article ids sharing a blocking key with ``article``.
+        """Rank eligible originals, then apply the scoring budget.
 
-        Both blocking schemes are *complete* for the rules they serve: a pair
-        the SimHash rule would accept always shares a band, and a pair the
-        title rule would accept always shares a prefix token. So this narrows
-        the work without changing a single verdict -- unlike the fixed
-        ``LIMIT 2000`` window scan it replaces, which quietly compared each
-        article against an arbitrary subset once the corpus outgrew the cap.
+        Stored keys cover title >= 0.9 and excerpt >= 0.92. Looser rules
+        require a window scan that also includes reports without shared keys.
+        Both paths rank shared-key count descending, then article ID ascending.
+        The cap can still omit a qualifying pair in a crowded eligible pool;
+        blocking completeness does not imply completeness after truncation.
         """
         keys = signature_values(article.title, article.excerpt)
-        if not keys:
+        fallback = self.title_threshold < 0.9 or self.excerpt_threshold < 0.92
+        if not keys and not fallback:
             return []
         conditions = [
             (ArticleSignature.kind == kind) & (ArticleSignature.value == value)
             for kind, value in keys
         ]
+        eligible = select(Article.id).where(Article.is_near_duplicate.is_(False))
+        published = ensure_utc(article.published_at)
+        if published is not None:
+            low = published - timedelta(hours=self.window_hours)
+            high = published + timedelta(hours=self.window_hours)
+            eligible = eligible.where(
+                (Article.published_at.is_(None))
+                | ((Article.published_at >= low) & (Article.published_at <= high))
+            )
+        if fallback:
+            candidate_id = Article.id
+            stmt = eligible.outerjoin(
+                ArticleSignature,
+                (ArticleSignature.article_id == Article.id)
+                & (or_(*conditions) if conditions else false()),
+            )
+        else:
+            # The correlated existence check keeps the lookup driven by the
+            # signature index instead of scanning every live article's keys.
+            candidate_id = ArticleSignature.article_id
+            stmt = select(candidate_id).where(
+                or_(*conditions),
+                eligible.where(Article.id == ArticleSignature.article_id).exists(),
+            )
         stmt = (
-            select(ArticleSignature.article_id)
-            .where(or_(*conditions))
-            .group_by(ArticleSignature.article_id)
-            # Ordering by shared-key count first means that if the guard below
-            # ever truncates, it keeps the most promising candidates rather
-            # than whichever rows the planner happened to emit.
-            .order_by(func.count(ArticleSignature.id).desc(), ArticleSignature.article_id)
+            stmt.group_by(candidate_id)
+            .order_by(func.count(ArticleSignature.id).desc(), candidate_id)
             .limit(self.max_candidates)
         )
         return [int(article_id) for article_id in self.session.execute(stmt).scalars()]
@@ -305,15 +334,8 @@ class DuplicateDetector:
         self.last_candidate_count = len(ids)
         if not ids:
             return []
-        stmt = select(Article).where(Article.id.in_(ids), Article.is_near_duplicate.is_(False))
-        published = ensure_utc(article.published_at)
-        if published is not None:
-            low = published - timedelta(hours=self.window_hours)
-            high = published + timedelta(hours=self.window_hours)
-            stmt = stmt.where(
-                (Article.published_at.is_(None))
-                | ((Article.published_at >= low) & (Article.published_at <= high))
-            )
+        # Stable ID order also makes equal final scores choose the oldest ID.
+        stmt = select(Article).where(Article.id.in_(ids)).order_by(Article.id)
         return list(self.session.execute(stmt).scalars())
 
     def check(self, article: NormalizedArticle) -> DuplicateVerdict:
@@ -361,18 +383,19 @@ class DuplicateDetector:
         for candidate in self._candidates(article):
             score = title_similarity(title, candidate.title)
             reason = "title_similarity"
-            if score < self.title_threshold and incoming_hash is not None and candidate.excerpt:
+            if score < self.title_threshold:
+                if incoming_hash is None or not candidate.excerpt:
+                    continue
                 candidate_hash = (
                     to_unsigned64(candidate.simhash)
                     if candidate.simhash is not None
                     else simhash(candidate.excerpt)
                 )
                 excerpt_score = 1.0 - hamming_distance(incoming_hash, candidate_hash) / SIMHASH_BITS
-                if excerpt_score >= self.excerpt_threshold:
-                    score, reason = excerpt_score, "excerpt_simhash"
-            if score >= min(self.title_threshold, self.excerpt_threshold) and (
-                best is None or score > best.similarity
-            ):
+                if excerpt_score < self.excerpt_threshold:
+                    continue
+                score, reason = excerpt_score, "excerpt_simhash"
+            if best is None or score > best.similarity:
                 best = DuplicateVerdict(True, candidate.id, reason, float(score))
         if best is not None:
             return best

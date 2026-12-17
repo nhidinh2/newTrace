@@ -168,8 +168,8 @@ class ArticleSignature(Base):
 
     Duplicate detection used to compare each incoming article against every
     article in a 96-hour window (capped, arbitrarily, at 2,000 rows). These
-    rows turn that scan into an index lookup, and remove the cap: candidates
-    are retrieved by shared key, not by truncating the window.
+    rows turn that scan into an index lookup at the default thresholds. The
+    scoring cap applies to eligible originals ranked by shared-key count.
 
     ``kind`` is ``simhash_band`` (``"<band index>:<byte>"``) or
     ``title_prefix`` (a token). Both live in one table so a single composite
