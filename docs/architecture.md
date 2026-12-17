@@ -117,3 +117,28 @@ SQLite via SQLAlchemy 2.x, with Alembic migrations in `migrations/`.
 `IngestionRun` and `EvaluationRun` record configuration, seed, git commit,
 counts, failures and artifact paths, so any run can be traced back to the code
 and settings that produced it.
+
+### Corpus coverage audit
+
+`coverage.corpus_coverage` serves `GET /health/coverage` and the Streamlit
+Health page. Two aggregate SELECTs return whole-corpus counters and a bounded
+page of source groups, without loading article text or ORM relationships.
+A correlated membership EXISTS counts an article once even if historical data
+assigns it to multiple stories. Source keys are lowercased and space-trimmed
+without changing stored provenance; missing keys share one null group.
+Counts partition each population by detected-copy flag, publication-date
+presence and membership presence. Retrieval time never fills a missing date.
+
+Known-domain totals exclude the unknown group. Source rows order by article
+count descending and domain ascending, with unknown last on count ties. The API
+returns requested limit/offset even for empty or out-of-range pages, while UI
+controls reset on page-size changes and clamp after corpus shrinkage. The chart
+and table show the current page; counters always describe all stored reports.
+The audit does not interpret ingestion status, model coverage, extraction
+quality, source ownership, detector recall or clustering accuracy.
+
+This bounds round trips and returned rows, not work: aggregation still scans
+the stored article population and groups domains. The two reads are live views
+under the caller's database isolation; concurrent ingestion can move pages or
+make totals and rows momentarily differ. No background cache, external request,
+model initialization or database migration is required by the audit service.
