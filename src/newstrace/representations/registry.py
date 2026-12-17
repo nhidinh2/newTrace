@@ -153,7 +153,7 @@ def store_vectors(
     # highest record id, so the cached index cannot detect it on its own.
     from newstrace.retrieval.index import invalidate
 
-    invalidate(method)
+    invalidate(method, session=session)
     return written
 
 
