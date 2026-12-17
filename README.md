@@ -236,6 +236,17 @@ serve, which is why the verdicts can be identical rather than merely similar
 (eight 8-bit bands cover any pair within seven flipped bits; the rule accepts
 at most five).
 
+Duplicate scoring now applies its candidate cap only after excluding known
+copies and reports outside the publication window. This prevents an archive or
+syndicated copies from using up the budget ahead of eligible originals. Title
+and excerpt scores must each pass their own threshold. If the configured title
+threshold is below 0.9 (or a detector's excerpt threshold below 0.92), lookup
+includes eligible reports without shared blocking keys. This fallback can cost
+more database work. The default 400-candidate cap still limits recall in crowded
+eligible pools; the historical sample above is not an exhaustive guarantee.
+Existing duplicate labels are preserved. See [the candidate policy](docs/architecture.md)
+for window, ranking and threshold details.
+
 BM25 over SQLite's FTS5 is available as `--method bm25`, and is what the
 `entity` filter now uses instead of lowercasing every article body in Python.
 

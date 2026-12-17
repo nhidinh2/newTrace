@@ -86,14 +86,31 @@ ingesting and lets the matrix be *extended* rather than rebuilt; and
 changes neither number. The database is part of the key, so rebinding the
 engine cannot serve the previous corpus.
 
-**Duplicate candidates come from an index, not a window scan.** Each article
+**Duplicate candidates are filtered before the scoring cap.** Each article
 writes blocking keys into `article_signatures`: eight 8-bit SimHash bands over
 the excerpt, and the prefix-filter tokens of the headline (both raw and
-masthead-stripped). Both are *complete* for the rules they serve -- any pair
+masthead-stripped). Both are *complete* at the default thresholds -- any pair
 within seven flipped bits shares a band, and a blended title score of 0.9
 requires a token Jaccard of 0.8, which is the bound the prefix is cut at -- so
-the verdicts are identical to the exhaustive scan they replace, not merely
-close. Token order inside the prefix filter is a fixed hash, never corpus
+blocking itself preserves eligible matches. Known copies and dated originals
+outside the inclusive publication window are excluded in SQL **before** ranking
+by shared-key count and article ID, then taking `near_duplicate_max_candidates`
+(default 400). Undated originals remain eligible; an undated incoming report
+has no time restriction. The cap still limits recall if the eligible pool is
+larger than the budget; it does not guarantee exhaustive-scan parity.
+
+Stored keys were built for title >= 0.9 and excerpt >= 0.92. Lowering either
+threshold switches to an eligible-window scan, including reports without shared
+keys, with the same ranking and cap. This avoids silently applying an invalid
+blocking guarantee; it can cost more SQL work and remains cap-limited. Thresholds
+must be finite in [0, 1], window hours nonnegative and the cap positive. Each
+signal must pass its own inclusive threshold: title takes precedence when it
+passes, otherwise excerpt SimHash is checked. Equal accepted scores choose the
+smallest article ID. Exact canonical URL, text-hash and title-hash checks retain
+their existing precedence and are not window- or cap-limited. Existing copy
+labels are not recomputed, and these heuristics do not verify independence.
+
+Token order inside the prefix filter is a fixed hash, never corpus
 frequency, because a frequency order would change as the corpus grows and
 silently invalidate keys written earlier.
 
