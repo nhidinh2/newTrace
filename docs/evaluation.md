@@ -25,6 +25,21 @@ test asserts it too.
 On the fixture corpus that is 81 / 27 / 27 articles, with a fit cutoff of
 `2026-08-22T05:30:00Z`.
 
+**Embedding coverage.** A live sweep reads only original vectors matching the
+configured encoder's model name and dimension. If the database holds vectors
+from several models, each run measures a single embedding space. The report and
+`metrics.json` show coverage by chronological partition and count articles in
+the evaluation window without matching vectors. Those articles cannot be
+retrieved; this does not change their relevance judgments. If the window has
+no matching vectors, or a compression sweep has none in its fit period, the
+run fails with an indexing hint before writing any projection. Index the
+missing articles with the configured model for full coverage.
+
+The configured encoder embeds the query set once. Every dense method uses the
+same input vectors, applying its own projection when needed, and PageRank uses
+those same vectors for its dense seed search. Query encoding and projection
+are outside the dense retrieval latency measurement.
+
 **The retrieval task.** For each held-out article, a short keyword query is built
 from its headline's content words. The system must return *the other* articles
 covering the same event: the source article is removed from both the candidate
@@ -35,6 +50,13 @@ Using the full headline as the query and letting the article match itself makes
 every method score identically — the first version of this sweep did exactly
 that and returned 0.952 nDCG@10 for all twelve configurations. The task above is
 what produces a signal.
+
+**Exact retrieval ties.** Dense cosine and TF-IDF retrieval break equal scores
+by ascending corpus row index, including ties crossing the top-k cutoff. This
+depends on the supplied corpus order, not article ID. Nonpositive limits return
+no hits. Cutoff selection uses partitioning and a tie scan, sorting only the
+selected rows. This ranking fix does not regenerate the historical measurements
+below; rerun evaluation before comparing results under the updated tie policy.
 
 **Relevance judgments** come, in order of preference, from reviewer labels
 (`data/labels/retrieval_judgments.csv`), the synthetic fixture story labels, or
@@ -179,6 +201,13 @@ Threshold tuned on fit+validation only (`newstrace.evaluation.tuning`), selectin
 fallback. Cosine similarity is not comparable across backends, so they carry
 separate values.
 
+For the public clustering benchmark (`make cluster-bench`), `--thresholds` must
+contain at least one finite number when tuning is enabled. Empty grids, NaN,
+and infinities are rejected before data downloads or embedding work. The CLI
+reports these as argument errors; Python callers receive `ValueError` when
+constructing `ClusterBenchConfig`. `--no-tune` permits an empty grid because it
+scores only the shipped threshold.
+
 Held-out clustering quality, full-dimensional representation:
 
 | metric | value |
@@ -318,7 +347,31 @@ reads as a quality collapse when it is really a stale index; re-run
 ```bash
 make ann                       # defaults: 64 lists, probes 1/4/8/16, PQ 0/48/96
 python scripts/run_ann.py --lists 128 --probes 1,8,32 --subvectors 96 --since-days 30
+# Smaller PQ codebooks; omit the optional stored-compression comparison arm.
+python scripts/run_ann.py --lists 64 --subvectors 0,48 --bits 4 --compare-dimensions ""
 ```
+
+ANN configurations are validated before a run is created. Lists and probes
+must be nonempty grids of positive integers; the subvector grid must be
+nonempty and contain nonnegative integers (`0` selects IVF-Flat). Optional
+comparison dimensions must be positive; an empty grid disables that arm.
+`top_k`, `max_queries`, `latency_repeats` and a supplied `since_days` must be
+positive integers. Seeds must fit scikit-learn's unsigned 32-bit range.
+The CLI reports invalid options as argument errors (exit 2), before creating
+the database or artifact directories. Empty comma-separated entries are errors.
+
+`--bits` / `n_bits` accepts **1–8** (default 8). PQ stores each subvector code
+in a `uint8`, so codebooks wider than 8 bits cannot be represented safely.
+Fewer than 8 bits still use one byte per subvector; they reduce the codebook
+size, not the payload byte width. Older versions accepted wider codebooks and
+could silently wrap code indices; any such experiment needs to be rerun with
+a supported width. No historical benchmark results have been regenerated.
+
+A positive subvector count must divide the actual embedding dimension. This
+layout check happens before coarse k-means training. In a sweep, incompatible
+layouts are skipped with a reason in JSON, Markdown and terminal output;
+valid layouts still run. IVF cell counts continue to clamp to the corpus size,
+and positive probe counts above the number of trained cells scan all cells.
 
 ## Public benchmark (BEIR)
 
@@ -337,6 +390,24 @@ top-10 overlap with the full-dimensional baseline, index memory, p95 -- plus a
 paired bootstrap interval on the nDCG delta against `full`. Projectors are
 fitted on a random 60% of the corpus and scored on all of it, mirroring the
 chronological fit used on the live corpus; relevance is binarised.
+
+Queries are evaluated and paired by their original BEIR **query ID**. Two IDs
+with the same text remain separate observations with their own judgments;
+duplicate judged IDs in `queries.jsonl` are rejected before embedding. Earlier
+versions keyed by text, which could silently overwrite judgments and rankings
+while still reporting the original query count. Rerun affected datasets before
+comparing results; historical committed measurements have not been recomputed.
+
+Each CLI run writes `metrics.json`, `results.md`, and `per_query.jsonl` under
+`artifacts/beir/<dataset>-<timestamp>/`. The table includes each configuration's
+scored query count. Each JSONL record contains the query ID and text, method,
+actual dimension, ranked and relevant document IDs, result counts, and unrounded
+per-query scores. These records support recomputing the aggregate metrics and
+seeded paired intervals without embedding again. `run_beir()` exposes the same
+records as `per_query`; the CLI stores them separately to keep `metrics.json`
+compact. Query text and document IDs come from the input dataset, so review them
+before sharing artifacts from private datasets. Repeated wording still counts
+once per ID; the bootstrap does not model dependence between related queries.
 
 One run is committed: [`experiments/beir-scifact`](experiments/beir-scifact),
 300 human-judged queries over 5,183 documents. It reverses the live sweep's
@@ -373,6 +444,38 @@ platform, seed, git commit), `metrics.json`, per-query and per-configuration
 tables, three plots and `report.md`. `report.md` is rendered *from*
 `metrics.json`, so the prose cannot drift from the measurements.
 
+## Exploring measured tradeoffs
+
+The Experiments page reads one saved run at a time. Set a minimum nDCG@10 and
+inclusive ceilings for index memory (MiB) and p95 query latency (ms), then inspect
+the matching configurations as points against either cost axis. The default
+shortlist shows only the Pareto frontier: a row is dominated if another valid
+row has at least its quality, no more memory and no more latency, with at least
+one strict improvement. Frontier membership uses all comparable rows in the run
+before filtering. Identical points share a frontier status; a tie never
+arbitrarily selects one representation. Switching runs resets the controls to
+that run's limits.
+
+The shared `evaluation.tradeoffs` service also supplies the written report's
+frontier table. It requires a named method, positive integral dimension,
+nDCG@10 in [0, 1], and finite positive measured costs. Zero quality is valid;
+zero costs, missing values, nonfinite values, booleans and numeric strings are
+excluded with row-specific reasons. Original result rows remain inspectable.
+The CSV identifies each selected measurement by its one-based `results` row,
+including repeated method/dimension pairs. Neither exploration nor report
+generation changes `metrics.json` or recomputes a benchmark. Historical reports
+remain untouched until explicitly regenerated with `make report`; regenerated
+plots omit invalid coordinates rather than drawing invented zeroes.
+
+This frontier compares saved, potentially rounded point estimates, not their
+uncertainty. It cannot establish statistical superiority, future workload
+latency, total application memory, or a recommended deployment configuration.
+The dashboard exposes stored confidence intervals without recalculating them;
+absent intervals are explicitly labelled. Read the paired deltas, query count,
+judgment source and run setup before choosing a configuration. Rows from
+different runs are never pooled. Dominance analysis is quadratic in the number
+of sweep configurations; it does not scan articles or load embedding matrices.
+
 ## What these numbers do not show
 
 The fixture test period holds 27 articles in 10 stories, and the live run scored
@@ -391,6 +494,45 @@ labels to measure it against, so the live report's clustering table is empty
 rather than filled with the system grading its own homework.
 
 See [limitations](limitations.md) for what the data itself does not cover.
+
+## Auditing the story-clustering benchmark
+
+`python scripts/run_cluster_bench.py --data-dir data/cluster_bench` validates
+both local splits before initializing the encoder or replaying the stream.
+For the selected language, IDs and cluster labels must be nonempty strings or
+integers (integer `1` and string `"1"` share an identity). Booleans, nulls and
+floating labels are rejected. Dates must parse as `YYYY-MM-DD HH:MM:SS` in UTC;
+optional title, text and source fields accept strings or null. Duplicate IDs
+within either language split and shared dev/test IDs stop a tuned run with a
+filename/record diagnostic or an overlap count. Checks include records beyond
+`--max-documents`; the limit must be positive and still selects a chronological
+prefix, never a sample. `--no-tune` reads only test and explicitly records that
+the dev/test check was not performed. Validation errors exit 1 before creating
+result artifacts.
+
+New `metrics.json` files contain `dataset.input_audit` for each consumed split:
+file SHA-256, total file records, selected-language population, selected count,
+actual truncation flag, and a versioned selected-stream SHA-256. The file hash
+uses the same bytes that were parsed. Stream fingerprint v1 hashes a UTF-8 JSON
+array in publication-time/document-ID order, with sorted keys, no extra JSON
+whitespace, and non-ASCII characters preserved. Each object contains `doc_id`,
+`title`, `text`, `published_at` (UTC ISO format), `source` and `cluster` after
+loader normalization. Hashing is incremental and does not materialize a second
+serialized corpus. Thus file formatting/order changes alter the file hash but
+leave the stream hash stable; changes to normalized consumed text or labels alter both.
+`results.md` renders the hashes and population counts from those same metrics.
+Historical artifacts remain unchanged and still render without the audit.
+
+When either selected-language split is actually truncated, published reference
+rows are omitted and the report says it is a prefix run. A limit above the
+population does not mark it as truncated. Full local streams retain published
+rows in a separate reference table, with no claim of verified protocol
+equivalence. These hashes identify local inputs, not an authenticated upstream
+release or verified human annotation. Disjoint IDs cannot detect identical
+text under different IDs or guarantee disjoint stories, publishers or time
+periods. Per-file reads are not a simultaneous snapshot; fingerprints do not
+identify model weights, software dependencies or an entire experiment environment.
+Synthetic regression tests check these contracts, not clustering quality.
 
 ## Clustering text overlap audit
 

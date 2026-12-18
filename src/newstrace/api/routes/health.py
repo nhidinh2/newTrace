@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from newstrace import __version__
 from newstrace.config import get_llm_settings, get_settings
+from newstrace.coverage import corpus_coverage
 from newstrace.db import get_db
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, StoryCluster
@@ -15,7 +16,7 @@ from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
 from newstrace.retrieval import fulltext
 from newstrace.retrieval.index import cache_stats, describe
-from newstrace.schemas import HealthResponse
+from newstrace.schemas import CorpusCoverageResponse, HealthResponse
 
 router = APIRouter(tags=["system"])
 
@@ -64,3 +65,12 @@ def health(session: Session = Depends(get_db)) -> HealthResponse:
         retrieval_cache={**cache_stats(), "resident": describe()},
         full_text_index=fulltext.available(session),
     )
+
+
+@router.get("/health/coverage", response_model=CorpusCoverageResponse)
+def coverage(
+    session: Session = Depends(get_db),
+    limit: int = Query(default=25, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
+) -> CorpusCoverageResponse:
+    return corpus_coverage(session, limit=limit, offset=offset)

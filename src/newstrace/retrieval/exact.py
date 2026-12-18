@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.sparse import csr_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from newstrace.representations.embedder import Embedder, get_embedder, l2_normalize
@@ -45,12 +46,26 @@ def cosine_scores(query: NDArray[np.float32], matrix: Matrix) -> NDArray[np.floa
 
 
 def top_k(scores: NDArray[np.float32], k: int) -> NDArray[np.int64]:
-    """Indices of the ``k`` highest scores, ties broken by index for determinism."""
-    if scores.size == 0:
+    """Highest-score indices, breaking cutoff ties by index; NaNs sort last.
+
+    Nonpositive limits return no indices. Selection costs O(n + k log k),
+    without sorting the entire corpus when k is small.
+    """
+    if scores.size == 0 or k <= 0:
         return np.zeros(0, dtype=np.int64)
     k = min(k, scores.size)
     partial = np.argpartition(-scores, k - 1)[:k]
-    return partial[np.lexsort((partial, -scores[partial]))].astype(np.int64)
+    cutoff = scores[partial[-1]]
+    # argpartition may choose any subset of a cutoff tie. Keep strictly better
+    # rows, then fill the remaining places from tied rows in corpus order.
+    if np.isnan(cutoff):
+        better = partial[~np.isnan(scores[partial])]
+        tied = np.flatnonzero(np.isnan(scores))
+    else:
+        better = partial[scores[partial] > cutoff]
+        tied = np.flatnonzero(scores == cutoff)
+    selected = np.concatenate((better, tied[: k - better.size]))
+    return selected[np.lexsort((selected, -scores[selected]))].astype(np.int64)
 
 
 class DenseRetriever:
@@ -183,16 +198,20 @@ class TfidfRetriever:
             ngram_range=(1, 2),
             min_df=1,
         )
-        self.matrix = (
-            self.vectorizer.fit_transform(list(texts))
-            if texts
-            else self.vectorizer.fit_transform([""])
-        )
+        # Preserve document rows even when tokenization removes every term.
+        # Such corpora have no lexical matches and no fitted query transformer.
+        self.matrix = csr_matrix((len(texts), 0), dtype=np.float64)
+        if texts:
+            try:
+                self.matrix = self.vectorizer.fit_transform(list(texts))
+            except ValueError as exc:
+                if not str(exc).startswith("empty vocabulary;"):
+                    raise
 
     def search(
         self, query: str, *, k: int = 10, allowed_ids: set[int] | None = None
     ) -> list[ScoredHit]:
-        if not self.article_ids:
+        if not self.article_ids or self.matrix.shape[1] == 0:
             return []
         q = self.vectorizer.transform([query])
         scores = np.asarray((self.matrix @ q.T).todense()).reshape(-1).astype(np.float32)

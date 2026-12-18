@@ -100,6 +100,52 @@ def ingest(
 
 
 @app.command()
+def backfill_embeddings(
+    batch_size: Annotated[int, typer.Option(min=1, max=400)] = 100,
+    max_articles: Annotated[int | None, typer.Option(min=1, max=2**63 - 1)] = None,
+    after_id: Annotated[int, typer.Option(min=0, max=2**63 - 1)] = 0,
+    through_id: Annotated[int | None, typer.Option(min=0, max=2**63 - 1)] = None,
+    fit_version: Annotated[str | None, typer.Option(help="Existing full fit to resume")] = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Count gaps without encoding or writing vectors")
+    ] = False,
+) -> None:
+    """Fill absent full vectors in bounded batches; emit a JSON checkpoint.
+
+    Uses the actual encoder and newest matching fit. Preserves existing vectors,
+    story assignments and claims. Pause concurrent embedding writers while running.
+    """
+    from newstrace.db import get_session_factory
+    from newstrace.representations.backfill import BackfillError
+    from newstrace.representations.backfill import backfill_embeddings as run_backfill
+
+    try:
+        result = run_backfill(
+            get_session_factory(),
+            batch_size=batch_size,
+            max_articles=max_articles,
+            after_id=after_id,
+            through_id=through_id,
+            fit_version=fit_version,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    except BackfillError as exc:
+        console.print_json(
+            json.dumps(
+                {
+                    **exc.result.as_dict(),
+                    "error": str(exc),
+                    "error_type": type(exc.__cause__).__name__,
+                }
+            )
+        )
+        raise typer.Exit(code=1) from exc
+    console.print_json(json.dumps(result.as_dict()))
+
+
+@app.command()
 def search(
     query: Annotated[str, typer.Argument(help="Natural-language query")],
     top_k: Annotated[int, typer.Option("--top-k", help="Number of results")] = 10,
@@ -111,6 +157,10 @@ def search(
     domain: Annotated[str | None, typer.Option(help="Restrict to a source domain")] = None,
     pagerank: Annotated[bool, typer.Option(help="Rerank with personalized PageRank")] = False,
     include_duplicates: Annotated[bool, typer.Option(help="Include near-duplicates")] = False,
+    one_per_story: Annotated[
+        bool,
+        typer.Option(help="Keep the highest-ranked report per story in a bounded candidate pool"),
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON")] = False,
 ) -> None:
     """Search stored articles and show why each result ranked where it did."""
@@ -123,6 +173,7 @@ def search(
         dimension=dimension,
         rerank_with_pagerank=pagerank,
         top_k=top_k,
+        one_per_story=one_per_story,
     )
     with session_scope() as session:
         response = run_search(session, request)
@@ -139,6 +190,8 @@ def search(
                             search_item_to_schema(i).model_dump(mode="json") for i in response.items
                         ],
                         "notes": response.notes,
+                        "one_per_story": response.one_per_story,
+                        "collapsed_candidates": response.collapsed_candidates,
                     }
                 )
             )
@@ -160,6 +213,11 @@ def search(
                 else "—",
             )
         console.print(table)
+        if response.one_per_story:
+            console.print(
+                f"  [dim]One result per story; {response.collapsed_candidates} additional "
+                "reports grouped in the candidate pool. Unclustered reports kept separately.[/dim]"
+            )
         for item in response.items[:3]:
             console.print(f"  [dim]{item.explanation}[/dim]")
         for note in response.notes:
@@ -240,6 +298,47 @@ def story(story_id: Annotated[int, typer.Argument(help="Story cluster id")]) -> 
                 console.print(f"      [dim]{evidence.source_domain} — {evidence.url}[/dim]")
         for note in summary.notes:
             console.print(f"  [yellow]{note}[/yellow]")
+
+
+@app.command()
+def digest(
+    topic: Annotated[
+        list[str] | None, typer.Option(help="Topic to include (repeatable); default: all")
+    ] = None,
+    since: Annotated[float, typer.Option(help="Look back this many hours")] = 48,
+    per_topic: Annotated[int, typer.Option(help="Stories per topic")] = 5,
+    min_sources: Annotated[int, typer.Option(help="Minimum independent sources")] = 1,
+    all_languages: Annotated[bool, typer.Option(help="Keep non-English stories")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON")] = False,
+) -> None:
+    """Top recent stories per topic, each with its sources, for notes and websites."""
+    from newstrace.digest import build_digest
+
+    topics = topic or list(load_topics())
+    with session_scope() as session:
+        result = build_digest(
+            session,
+            topics=topics,
+            since_hours=since,
+            per_topic=per_topic,
+            min_sources=min_sources,
+            english_only=not all_languages,
+        )
+    if as_json:
+        # Plain print: Rich would wrap long URLs and break the JSON for other tools.
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    for name, items in result["topics"].items():
+        console.print(f"\n[bold]{name}[/bold]")
+        if not items:
+            console.print(f"  [dim]No stories in the last {since:g} hours.[/dim]")
+        for item in items:
+            console.print(
+                f"  {truncate(item['title'], 80)}  [cyan]{item['independent_sources']} "
+                f"independent[/cyan]  [dim]{item['earliest_report']['url']}[/dim]"
+            )
+    if result["newest_article_at"] is None:
+        console.print("\n[yellow]Nothing recent. Run `make refresh` first.[/yellow]")
 
 
 @app.command()

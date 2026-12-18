@@ -29,6 +29,10 @@ That story page is the duplicate handling doing real work: nine articles, eight
 of them regional syndications of a single wire story, counted as **one**
 independent source rather than nine.
 
+The Timeline tab includes daily reporting activity in UTC, with near-duplicates
+in a separate series. These are article counts, not independent-source counts.
+Undated articles are counted separately and remain in the report list below.
+
 ## Quickstart
 
 No API key, no GPU, no network — the demo runs on committed fixtures.
@@ -68,9 +72,70 @@ needs one pass to build them:
 make db && make backfill    # SimHash bands, title prefix tokens, FTS5 rows
 ```
 
+Fill missing full-dimensional embeddings after importing articles without indexing
+or changing the encoder, without replaying story assignments or claim extraction:
+
+```bash
+scripts/run.sh newstrace backfill-embeddings --dry-run
+scripts/run.sh newstrace backfill-embeddings --batch-size 100 --max-articles 1000
+# Resume using last_article_id, through_id and fit_version from the JSON report:
+scripts/run.sh newstrace backfill-embeddings --after-id 1000 --through-id 2500 --fit-version identity
+```
+
+The numbers above illustrate checkpoint fields; use the values returned for your
+database. The JSON identifies the **actual** encoder (including automatic hashing
+fallback), dimension and preprocessing version. Review those before writing;
+`--dry-run` initializes that encoder but never encodes text or writes vectors.
+Start the write run from zero after a preview; preview checkpoints only describe
+scanning. Only resume a write run with the same database, actual encoder and
+preprocessing settings.
+If those change, start again without `--after-id`.
+
+Each batch scans at most 400 articles in ID order and commits independently;
+`--max-articles` caps scanned articles, including already-present rows. The run
+freezes the highest article ID and newest full fit matching the actual model and
+dimension (or `identity` if none exists). Later arrivals wait for a fresh run.
+`complete` means that ID window was scanned, **not** that every stored vector is
+valid. `already_present` includes damaged or stale rows: this command only appends
+absent records and never repairs existing vectors. `missing` counts absent rows
+encountered; `written` counts committed new rows and stays zero in a preview.
+Copies are included. A failed batch rolls back and exits 1 with a JSON checkpoint;
+earlier batches remain committed, and retrying is idempotent.
+
+Pause concurrent embedding writers while running. Existing vectors, compressed
+fits, claims, story memberships and centroids are preserved; the selected full
+fit gains articles, so its population changes. The command does not rebuild
+projectors or change serving-model selection. In a mixed-model database, readers
+must select the matching model, dimension and fit. No retrieval-quality claim
+follows from completing a backfill.
+
 `make help` lists every target; `make check` runs lint, types and tests, which
 is also what CI runs on every push, alongside a job that replays this
 quickstart offline.
+
+### Explore more stories in search
+
+Enable **One result per story** on the Search page to keep the highest-ranked
+report from each stored story. Unclustered reports stay separate. Each result
+keeps its source link, excerpt and ranking explanation; **Story details** opens
+the complete coverage and timeline. Leave the option off to compare individual
+reports as before. Story grouping does not establish source independence.
+
+The same mode is available through the CLI and API:
+
+```bash
+scripts/run.sh newstrace search "AI agent security evaluations" --one-per-story --top-k 10
+curl -X POST http://localhost:8000/search -H 'Content-Type: application/json' \
+  -d '{"query":"AI agent security evaluations","one_per_story":true,"top_k":10}'
+```
+
+Grouping follows reranking over a larger, bounded candidate pool (100–1,000
+reports, depending on the requested result count), so it can return fewer than
+the requested results and is not an exhaustive story search. Responses disclose
+pool limits and report `collapsed_candidates`, the number of additional
+same-story reports omitted across that pool. Existing filters and duplicate
+settings still apply. This mode changes presentation, not stored memberships
+or the article-level benchmark protocol.
 
 ## Results
 
@@ -180,7 +245,8 @@ Clustering had the same problem as retrieval: its only score came from 135
 fixture articles labelled for this repository. The production clusterer now
 also replays a public news stream with human story labels, the English test
 split of Miranda et al. (EMNLP 2018): 8,726 articles in 222 stories, scored
-with the paper's own pairwise F1 so its published rows compare directly
+with pairwise F1. Published rows provide reference context; protocol
+equivalence has not been verified
 ([`docs/experiments/cluster-bench`](docs/experiments/cluster-bench)):
 
 | System | pairwise F1 | P | R |
@@ -211,6 +277,13 @@ threshold stays at 0.88, because both depend on text length, and the median
 live article is 169 characters. Settling them needs live articles labelled by
 story, which is the next step.
 
+Clustering benchmark inputs are validated before encoding: tuned runs reject
+shared dev/test document IDs, including beyond any requested stream prefix.
+New JSON and Markdown artifacts record file/stream SHA-256 fingerprints and
+population counts. Truncated runs omit published reference rows; full local
+runs label them as context rather than verified reproductions. See
+[the benchmark audit contract](docs/evaluation.md#auditing-the-story-clustering-benchmark).
+
 ## Serving the index
 
 The retrieval numbers above are scan times. What a query actually costs is a
@@ -235,6 +308,17 @@ exhaustive scan. Both blocking schemes are complete for the thresholds they
 serve, which is why the verdicts can be identical rather than merely similar
 (eight 8-bit bands cover any pair within seven flipped bits; the rule accepts
 at most five).
+
+Duplicate scoring now applies its candidate cap only after excluding known
+copies and reports outside the publication window. This prevents an archive or
+syndicated copies from using up the budget ahead of eligible originals. Title
+and excerpt scores must each pass their own threshold. If the configured title
+threshold is below 0.9 (or a detector's excerpt threshold below 0.92), lookup
+includes eligible reports without shared blocking keys. This fallback can cost
+more database work. The default 400-candidate cap still limits recall in crowded
+eligible pools; the historical sample above is not an exhaustive guarantee.
+Existing duplicate labels are preserved. See [the candidate policy](docs/architecture.md)
+for window, ranking and threshold details.
 
 BM25 over SQLite's FTS5 is available as `--method bm25`, and is what the
 `entity` filter now uses instead of lowercasing every article body in Python.
@@ -277,6 +361,14 @@ make cluster-bench DOWNLOAD=1            # story clustering, on human labels
 before `make ann` — the comparison arm reads them, and every row in the ANN
 table reports what fraction of the corpus its vectors cover so a stale fit
 cannot be mistaken for a quality collapse.
+
+In **Experiments**, shortlist saved configurations by minimum nDCG@10, maximum
+index memory and maximum p95 latency. The scatter plot and downloadable CSV
+share these inclusive limits; **Only Pareto frontier** hides configurations
+dominated on the three measured objectives. Open **Saved uncertainty intervals**
+before interpreting a small quality difference. Missing or invalid measurements
+have explicit exclusion reasons. Exploring a run never retrains or rewrites it.
+`make report` renders the same frontier from saved measurements.
 
 The BEIR and clustering-benchmark downloads are the only networked steps in
 this repository, and both are opt-in. `nfcorpus` and `arguana` are the same
@@ -332,6 +424,27 @@ corroboration, and source counts do not establish truth. Full list in
 | Markov chains | PageRank as a stationary distribution | Convergence iterations, damping sensitivity |
 
 </details>
+
+### Audit corpus coverage
+
+Open **Health → Corpus coverage** to inspect dated reports, reports outside
+stories, missing source domains and detected copies. A stacked source chart
+and paged table show where stored coverage comes from, including gaps by domain.
+The 10/25/50-source pages sort by report count and then domain; changing page
+size resets the page, and a shrinking corpus clamps it to an available page.
+
+`GET /health/coverage?limit=25&offset=0` exposes the same audit. `totals` always
+covers the whole stored corpus, including copies; `sources` is the selected
+page and `source_group_count` includes an unknown-domain group when needed.
+The endpoint is read-only and does not load an embedding model. Limits are
+1–200 source groups, with a nonnegative offset.
+
+Counts describe dataset coverage, not news completeness or quality. Reports
+without publication dates stay undated even if they have retrieval timestamps.
+A story assignment does not establish clustering accuracy. “Not flagged as
+copies” does not establish independent reporting, and distinct domains may
+share ownership or original material. Source keys are lowercased and trimmed
+of surrounding spaces for this view only; blank keys form an unknown group.
 
 ### Inspect clustering benchmark text overlap
 

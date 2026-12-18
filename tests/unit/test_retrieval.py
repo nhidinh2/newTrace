@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import numpy as np
 import pytest
@@ -53,6 +53,46 @@ def test_top_k_clamps_to_available_items() -> None:
     assert len(top_k(np.array([0.2, 0.1], dtype=np.float32), 10)) == 2
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0] * 20,
+        [0.5, 0.9, 0.5, 0.5, 0.1] * 4,
+        [-0.5, 0.0, -0.5, -1.0, 0.0] * 4,
+        [np.nan, -np.inf, np.inf, 0.5, np.nan, -np.inf, np.inf] * 3,
+    ],
+)
+def test_top_k_matches_full_sort_at_every_cutoff(values: list[float]) -> None:
+    scores = np.asarray(values, dtype=np.float32)
+    expected = np.lexsort((np.arange(scores.size), -scores))
+    for k in range(1, scores.size + 3):
+        actual = top_k(scores, k)
+        np.testing.assert_array_equal(actual, expected[:k], err_msg=f"cutoff k={k}")
+        assert actual.dtype == np.int64
+
+
+@pytest.mark.parametrize("k", [0, -1, -25])
+def test_top_k_nonpositive_limit_is_empty(k: int) -> None:
+    assert top_k(np.ones(20, dtype=np.float32), k).size == 0
+
+
+@pytest.mark.parametrize("method", ["dense", "tfidf"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_retriever_cutoff_ties_preserve_corpus_row_order(method: str, filtered: bool) -> None:
+    # IDs deliberately descend: the documented tiebreaker is row index, not ID.
+    article_ids = list(range(120, 100, -1))
+    if method == "dense":
+        retriever = DenseRetriever(article_ids, np.ones((20, 2), dtype=np.float32))
+        query = np.ones(2, dtype=np.float32)
+    else:
+        retriever = TfidfRetriever(article_ids, ["shared news report"] * 20)
+        query = "shared news"
+    candidates = article_ids[::2] if filtered else article_ids
+    hits = retriever.search(query, k=5, allowed_ids=set(candidates) if filtered else None)
+    assert [hit.article_id for hit in hits] == candidates[:5]
+    assert [hit.rank for hit in hits] == [1, 2, 3, 4, 5]
+
+
 def test_dense_retriever_orders_and_filters(populated_session: Session) -> None:
     from newstrace.representations.registry import load_vectors
 
@@ -82,6 +122,25 @@ def test_tfidf_returns_nothing_for_unmatched_query(populated_session: Session) -
     articles = populated_session.query(Article).all()
     retriever = TfidfRetriever([a.id for a in articles], [a.body_text for a in articles])
     assert retriever.search("zzzz qqqq unmatched vocabulary", k=5) == []
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [[], [""], ["  \t\n"], ["!!! ..."], ["a I x"], ["the and or"], ["", "the and", "..."]],
+)
+def test_tfidf_handles_corpora_without_indexable_terms(texts: list[str]) -> None:
+    article_ids = list(range(1, len(texts) + 1))
+    retriever = TfidfRetriever(article_ids, texts)
+    assert retriever.matrix.shape == (len(texts), 0)
+    assert retriever.search("news") == []
+    assert retriever.search("the", allowed_ids=set(article_ids)) == []
+    assert retriever.memory_bytes() >= 0
+
+
+def test_tfidf_preserves_rows_for_documents_without_terms() -> None:
+    retriever = TfidfRetriever([10, 20, 30], ["the and", "solar energy", "..."])
+    assert [hit.article_id for hit in retriever.search("solar")] == [20]
+    assert retriever.search("solar", allowed_ids={10, 30}) == []
 
 
 def test_recency_weight_decays() -> None:
@@ -172,6 +231,36 @@ def test_chronological_split_is_ordered_and_leak_free(populated_session: Session
 def test_chronological_split_on_empty_input() -> None:
     split = chronological_split([])
     assert split.fit_ids == [] and split.test_ids == []
+    split.assert_no_leakage()
+
+
+def test_chronological_split_with_mixed_publication_dates() -> None:
+    articles = [
+        Article(id=6, published_at=datetime(2026, 1, 4, tzinfo=UTC)),
+        Article(id=2, published_at=None),
+        Article(id=5, published_at=datetime(2026, 1, 3)),
+        Article(id=3, published_at=datetime(2026, 1, 2, tzinfo=UTC)),
+        Article(id=1, published_at=None),
+        # Same instant as article 3, expressed in a different timezone.
+        Article(id=4, published_at=datetime(2026, 1, 1, 18, tzinfo=timezone(timedelta(hours=-6)))),
+    ]
+    split = chronological_split(articles)
+    assert split.fit_ids == [1, 2, 3]
+    assert split.validation_ids == [4]
+    assert split.test_ids == [5, 6]
+    assert split.fit_cutoff == datetime(2026, 1, 2, tzinfo=UTC)
+    assert split.validation_cutoff == split.fit_cutoff
+    assert chronological_split(list(reversed(articles))) == split
+    split.assert_no_leakage()
+
+
+def test_chronological_split_with_only_undated_articles() -> None:
+    split = chronological_split([Article(id=i, published_at=None) for i in [5, 3, 1, 4, 2]])
+    assert split.fit_ids == [1, 2, 3]
+    assert split.validation_ids == [4]
+    assert split.test_ids == [5]
+    assert split.fit_cutoff is None
+    assert split.validation_cutoff is None
     split.assert_no_leakage()
 
 

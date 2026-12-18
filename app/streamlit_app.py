@@ -17,9 +17,12 @@ import streamlit as st
 from sqlalchemy import func, select
 
 from newstrace import __version__
+from newstrace.api.serializers import claim_to_schema
 from newstrace.claims.evidence import load_claims
 from newstrace.config import get_llm_settings, get_settings, load_topics
+from newstrace.coverage import corpus_coverage
 from newstrace.db import create_all, session_scope
+from newstrace.evaluation.tradeoffs import TRADEOFF_NOTE, analyze_tradeoffs
 from newstrace.ingestion.deduplicate import strip_site_suffix
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
@@ -27,7 +30,13 @@ from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
 from newstrace.search import SearchFilters, SearchRequest
 from newstrace.search import search as run_search
-from newstrace.stories import build_timeline, list_stories, load_story
+from newstrace.stories import (
+    StoryArticles,
+    build_story_activity,
+    build_timeline,
+    list_stories,
+    load_story,
+)
 from newstrace.summarization.extractive import ExtractiveSummarizer
 from newstrace.utils import truncate
 
@@ -101,6 +110,17 @@ def fmt_time(value: datetime | None) -> str:
 # metrics are mapped explicitly rather than guessed at, because a generic
 # prettifier turns "ndcg_at_10" into "Ndcg At 10".
 COLUMN_LABELS = {
+    **{
+        f"ci_{metric}{delta}_{stat}": f"{label}{comparison} · {stat_label}"
+        for metric, label in (
+            ("ndcg_at_10", "nDCG at 10"),
+            ("recall_at_10", "Recall at 10"),
+            ("mrr", "MRR"),
+            ("topk_overlap_at_10", "Top-k overlap at 10"),
+        )
+        for delta, comparison in (("", ""), ("_delta", " delta vs Full"))
+        for stat, stat_label in (("mean", "mean"), ("lo", "CI lower"), ("hi", "CI upper"))
+    },
     "article_id": "Article",
     "articles": "Articles",
     "artifact_path": "Artifact",
@@ -113,6 +133,7 @@ COLUMN_LABELS = {
     "feeds": "Feeds",
     "fetched": "Fetched",
     "fit_version": "Fit version",
+    "frontier": "Pareto frontier",
     "gdelt_query": "GDELT query",
     "id": "Run",
     "inserted": "Inserted",
@@ -299,8 +320,89 @@ def page_top_stories() -> None:
                     st.switch_page(STORY_PAGE)
 
 
+def render_story_activity(bundle: StoryArticles) -> None:
+    """A compact view of publication volume before the individual reports."""
+    activity = build_story_activity(bundle)
+    st.markdown("#### Reporting activity")
+    if activity.days:
+        frame = pd.DataFrame(
+            [
+                {
+                    "Publication day (UTC)": day.day.isoformat(),
+                    "UTC day": day.day.isoformat(),
+                    "Non-duplicate reports": day.report_count,
+                    "Near-duplicates": day.duplicate_count,
+                }
+                for day in activity.days
+            ]
+        )
+        st.vega_lite_chart(
+            frame,
+            {
+                "height": 280,
+                "mark": "bar",
+                "transform": [
+                    {
+                        "fold": ["Non-duplicate reports", "Near-duplicates"],
+                        "as": ["Report type", "Articles"],
+                    }
+                ],
+                "encoding": {
+                    "x": {
+                        "field": "Publication day (UTC)",
+                        "title": "Publication day (UTC)",
+                        "type": "temporal",
+                        "timeUnit": "utcyearmonthdate",
+                        "scale": {"type": "utc"},
+                        "axis": {"format": "%d %b", "tickMinStep": 86400000},
+                    },
+                    "y": {
+                        "field": "Articles",
+                        "type": "quantitative",
+                        "axis": {"tickMinStep": 1},
+                    },
+                    "color": {
+                        "field": "Report type",
+                        "type": "nominal",
+                        "scale": {
+                            "domain": ["Non-duplicate reports", "Near-duplicates"],
+                            "range": ["#C9774F", "#8F8679"],
+                        },
+                        "legend": {"orient": "bottom", "title": None},
+                    },
+                    "tooltip": [
+                        {"field": "UTC day", "type": "nominal"},
+                        {"field": "Report type", "type": "nominal"},
+                        {"field": "Articles", "type": "quantitative"},
+                    ],
+                },
+            },
+            width="stretch",
+        )
+    else:
+        st.info("No publication dates available for this story.")
+    st.caption(
+        "Daily article counts, not independent-source counts; near-duplicates shown separately."
+    )
+    undated = activity.undated_report_count + activity.undated_duplicate_count
+    if undated:
+        st.caption(
+            f"Undated articles excluded from chart: non-duplicate reports "
+            f"{activity.undated_report_count}, near-duplicates {activity.undated_duplicate_count}. "
+            "These articles remain available below."
+        )
+
+
 def page_story_detail() -> None:
     st.header("Story")
+    # Deep links are user input. Parse once, before either a database lookup or
+    # picker selection, and keep IDs within SQLite's signed integer range.
+    try:
+        requested_id = int(query_param("story"))
+    except ValueError:
+        requested_id = None
+    if requested_id is not None and not 0 < requested_id <= 2**63 - 1:
+        requested_id = None
     with session_scope() as session:
         # Newest first, and capped: the picker is for getting back to something
         # you were reading, not for scrolling four thousand rows.
@@ -313,7 +415,7 @@ def page_story_detail() -> None:
         # A story reached by link or by the Stories page may be older than the
         # cap, so it is added rather than silently swapped for another story.
         held = st.session_state.get("story_id")
-        for candidate in (held, int(query_param("story") or 0)):
+        for candidate in (held, requested_id):
             if isinstance(candidate, int) and candidate and candidate not in headlines:
                 story = session.get(StoryCluster, candidate)
                 if story is not None:
@@ -322,8 +424,7 @@ def page_story_detail() -> None:
         if not ids:
             st.info("No stories yet. Run `make demo` first.")
             return
-        requested = query_param("story")
-        from_url = int(requested) if requested.isdigit() and int(requested) in ids else None
+        from_url = requested_id if requested_id in ids else None
         # ``?story=`` is written back on every render, so it only wins when it
         # changes; otherwise it would override the story the "Open story" button
         # just selected. The selectbox is keyed on ``story_id`` so that widget
@@ -371,6 +472,7 @@ def page_story_detail() -> None:
         )
 
         with tab_timeline:
+            render_story_activity(bundle)
             st.caption(
                 "Ordering reflects publication timestamps in this dataset only. The earliest "
                 "available report is not proof of who reported a claim first."
@@ -428,17 +530,13 @@ def page_story_detail() -> None:
             if not claims:
                 st.info("No claims extracted for this story.")
             for claim, evidence in claims[:30]:
-                domains = {e.article_id: e for e in evidence}
-                independent = len(
-                    {
-                        a.source_domain
-                        for a in bundle.articles
-                        if a.id in domains and not a.is_near_duplicate
-                    }
-                )
-                status = "Repeated" if independent > 1 else "Single source"
-                if any(e.stance in ("disputes", "unclear") for e in evidence):
-                    status = "Disputed or unclear"
+                view = claim_to_schema(claim, evidence)
+                independent = view.independent_domain_count
+                status = {
+                    "repeated": "Repeated",
+                    "single_source": "Single source",
+                    "unclear": "Disputed or unclear",
+                }[view.status]
                 with st.expander(f"{status} — {truncate(claim.normalized_claim, 110)}"):
                     st.caption(
                         f"Extraction: {claim.extraction_method.replace('_', ' ')} · "
@@ -446,14 +544,11 @@ def page_story_detail() -> None:
                         f"{independent} independent source"
                         f"{'' if independent == 1 else 's'}"
                     )
-                    for ev in evidence:
-                        article = next((a for a in bundle.articles if a.id == ev.article_id), None)
-                        if article is None:
-                            continue
-                        dup = " *(near-duplicate)*" if article.is_near_duplicate else ""
+                    for ev in view.evidence:
+                        dup = " *(near-duplicate)*" if ev.is_near_duplicate else ""
                         st.markdown(
-                            f"- **{article.source_domain}** ({ev.stance}){dup}: {ev.excerpt}  \n"
-                            f"  [{article.url}]({article.url})"
+                            f"- **{ev.source_domain}** ({ev.stance}){dup}: {ev.excerpt}  \n"
+                            f"  [{ev.url}]({ev.url})"
                         )
 
         with tab_sources:
@@ -492,6 +587,12 @@ def page_search() -> None:
         )
         topic = None if chosen == "All topics" else chosen
         top_k = right.number_input("Results", min_value=1, max_value=30, value=10)
+        one_per_story = st.checkbox(
+            "One result per story",
+            value=False,
+            help="Keep the highest-ranked report from each story after reranking. "
+            "Unclustered reports stay separate. Grouping does not establish source independence.",
+        )
 
         # Everything below changes how retrieval runs rather than what you are
         # asking for, and the experiment dashboard is where it is compared.
@@ -526,14 +627,23 @@ def page_search() -> None:
                 dimension=dimension,
                 rerank_with_pagerank=pagerank,
                 top_k=top_k,
+                one_per_story=one_per_story,
             )
             response = run_search(session, request)
             st.caption(
                 f"{len(response.items)} results · {response.method.replace('_', ' ')} · "
                 f"{response.took_ms:.1f} ms · {response.candidates_considered} candidates"
             )
+            if response.one_per_story:
+                st.caption(
+                    f"{response.collapsed_candidates} additional reports grouped in the candidate "
+                    "pool · Unclustered reports stay separate · Story grouping does not "
+                    "establish source independence."
+                )
             for note in response.notes:
                 st.warning(note)
+            if not response.items:
+                st.info("No results. Try another query or broaden the filters.")
             for item in response.items:
                 with st.container(border=True):
                     st.markdown(f"**{item.article.title}**")
@@ -545,6 +655,11 @@ def page_search() -> None:
                     st.caption(f"Why this ranked here — {item.explanation}")
                     if item.story_id:
                         st.caption(f"Part of story {item.story_id}")
+                        if st.button("Story details", key=f"search-story-{item.article.id}"):
+                            st.session_state["story_id"] = item.story_id
+                            st.switch_page(STORY_PAGE)
+                    else:
+                        st.caption("Unclustered report")
 
 
 def page_topics() -> None:
@@ -569,6 +684,110 @@ def page_topics() -> None:
     st.dataframe(frame, width="stretch", hide_index=True, column_config=column_config(frame))
 
 
+def experiment_tradeoffs(rows: list[dict[str, object]], run_key: str) -> None:
+    """Explore one run's measured means; never rerun or rewrite the experiment."""
+    st.subheader("Find a configuration within your budget")
+    st.caption(
+        "Compare observed means within this saved run. Frontier membership does not establish "
+        "statistical superiority; inspect the saved uncertainty intervals before choosing."
+    )
+    with st.expander("How the frontier is calculated"):
+        st.write(TRADEOFF_NOTE)
+    analysis = analyze_tradeoffs(rows)
+    if analysis.excluded:
+        with st.expander(f"Excluded measurements ({len(analysis.excluded)})"):
+            for excluded in analysis.excluded:
+                st.write(f"Result row {excluded.row}: {excluded.reason}.")
+    if not analysis.points:
+        st.info("No configurations have complete, valid quality and positive cost measurements.")
+        return
+
+    # Run-specific keys prevent a previous run's limits from silently carrying over.
+    minimum = st.number_input(
+        "Minimum nDCG at 10",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.0,
+        step=0.01,
+        key=f"quality:{run_key}",
+    )
+    costs = st.columns(2)
+    memory = costs[0].number_input(
+        "Maximum index memory (MiB)",
+        min_value=0.0,
+        value=max(p.memory_mib for p in analysis.points),
+        format="%.6f",
+        key=f"memory:{run_key}",
+    )
+    latency = costs[1].number_input(
+        "Maximum p95 latency (ms)",
+        min_value=0.0,
+        value=max(p.latency_ms for p in analysis.points),
+        format="%.6f",
+        key=f"latency:{run_key}",
+    )
+    frontier_only = st.checkbox("Only Pareto frontier", value=True, key=f"frontier:{run_key}")
+    selected = analysis.shortlist(
+        min_quality=minimum,
+        max_memory_mib=memory,
+        max_latency_ms=latency,
+        frontier_only=frontier_only,
+    )
+    st.caption(
+        f"{len(selected)} matching configurations · {len(analysis.points)} comparable · "
+        f"{len(analysis.excluded)} excluded"
+    )
+    if not selected:
+        st.info("No configurations match these budgets. Try relaxing a limit.")
+        return
+
+    frame = pd.DataFrame(p.as_dict() for p in selected)
+    frame["method"] = frame["method"].map(method_label)
+    axis = st.selectbox(
+        "Compare quality against",
+        ["Index memory (MiB)", "p95 latency (ms)"],
+        key=f"axis:{run_key}",
+    )
+    x_key = (
+        "system_index_memory_mib" if axis == "Index memory (MiB)" else "system_p95_query_latency_ms"
+    )
+    # Nominal identity avoids visually joining distinct configurations with lines.
+    chart = frame.rename(columns=COLUMN_LABELS).copy()
+    chart["Configuration"] = [
+        f"Row {p.row}: {method_label(p.method)} · d={p.dimension}" for p in selected
+    ]
+    chart["Status"] = ["Frontier" if p.frontier else "Dominated" for p in selected]
+    st.vega_lite_chart(
+        chart,
+        {
+            "mark": {"type": "point", "filled": True, "size": 100},
+            "encoding": {
+                "x": {"field": COLUMN_LABELS[x_key], "type": "quantitative"},
+                "y": {"field": "nDCG at 10", "type": "quantitative", "scale": {"domain": [0, 1]}},
+                "color": {"field": "Method", "type": "nominal"},
+                "shape": {"field": "Status", "type": "nominal"},
+                "tooltip": [
+                    {"field": "Configuration", "type": "nominal"},
+                    {"field": "nDCG at 10", "type": "quantitative"},
+                    {"field": "Index memory (MiB)", "type": "quantitative"},
+                    {"field": "p95 latency (ms)", "type": "quantitative"},
+                    {"field": "Status", "type": "nominal"},
+                ],
+            },
+        },
+        width="stretch",
+    )
+    st.dataframe(frame, width="stretch", hide_index=True, column_config=column_config(frame))
+    st.download_button(
+        "Download shortlist (CSV)",
+        frame.to_csv(index=False),
+        "newstrace-shortlist.csv",
+        mime="text/csv",
+        key=f"download:{run_key}",
+    )
+    st.caption("Result row identifies the original measurement in this run's metrics.json.")
+
+
 def page_experiments() -> None:
     st.header("Experiments")
     settings = get_settings()
@@ -581,14 +800,33 @@ def page_experiments() -> None:
     metrics = json.loads((Path(choice) / "metrics.json").read_text(encoding="utf-8"))
 
     split = metrics.get("split", {})
-    cols = st.columns(4)
+    cols = st.columns(3)
     cols[0].metric("Articles", metrics.get("article_count", 0))
     cols[1].metric("Queries", metrics.get("query_count", 0))
     cols[2].metric("Test articles", split.get("test_count", 0))
-    cols[3].metric("Judgments", metrics.get("judgment_source", "—"))
+    st.caption(f"Judgment source: {metrics.get('judgment_source', '—')}")
 
     rows = metrics.get("results", [])
     if rows:
+        experiment_tradeoffs(rows, str(choice))
+        with st.expander("Saved uncertainty intervals"):
+            uncertainty = pd.DataFrame(rows)
+            keys = [
+                c
+                for c in uncertainty.columns
+                if c in ("method", "dimension", "retrieval_ndcg_at_10") or c.startswith("ci_")
+            ]
+            if any(c.startswith("ci_") for c in keys):
+                if "method" in uncertainty:
+                    uncertainty["method"] = uncertainty["method"].map(method_label)
+                st.dataframe(
+                    uncertainty[keys],
+                    width="stretch",
+                    hide_index=True,
+                    column_config=column_config(uncertainty[keys]),
+                )
+            else:
+                st.info("No uncertainty intervals were saved for this run.")
         frame = pd.DataFrame(rows)
         st.subheader("Quality versus cost")
         shown = frame[
@@ -638,6 +876,74 @@ def page_experiments() -> None:
             st.markdown(report.read_text(encoding="utf-8"))
 
 
+def render_corpus_coverage(session) -> None:
+    st.subheader("Corpus coverage")
+    page_size = st.selectbox("Sources per page", [10, 25, 50], index=1, key="coverage_size")
+    if st.session_state.get("_coverage_size") != page_size:
+        st.session_state["coverage_page"] = 1
+    st.session_state["_coverage_size"] = page_size
+    page = int(st.session_state.get("coverage_page", 1))
+    audit = corpus_coverage(session, limit=page_size, offset=(page - 1) * page_size)
+    totals = audit.totals
+    columns = st.columns(4)
+    columns[0].metric("Dated reports", f"{totals.dated_count} / {totals.article_count}")
+    columns[1].metric("Outside stories", totals.unclustered_count)
+    columns[2].metric("Missing source domain", totals.unknown_domain_article_count)
+    columns[3].metric("Detected copies", totals.duplicate_count)
+    st.caption(
+        f"{totals.known_domain_count} known source domains · "
+        f"{totals.undated_count} reports without publication dates · "
+        f"{totals.clustered_count} reports assigned to stories. "
+        "All counts include detected copies."
+    )
+    st.caption(audit.note)
+    if not totals.article_count:
+        st.info("No stored articles to audit. Ingest reports to inspect corpus coverage.")
+        return
+    pages = max(1, (audit.source_group_count + page_size - 1) // page_size)
+    if page > pages:
+        page = pages
+        st.session_state["coverage_page"] = page
+        audit = corpus_coverage(session, limit=page_size, offset=(page - 1) * page_size)
+    selected = st.number_input(
+        "Source page", min_value=1, max_value=pages, step=1, key="coverage_page"
+    )
+    if selected != page:
+        audit = corpus_coverage(session, limit=page_size, offset=(selected - 1) * page_size)
+    if not audit.sources:
+        st.info("Source coverage changed while reading. Refresh to inspect the current page.")
+        return
+    frame = pd.DataFrame(
+        [
+            {
+                "Source": row.source_domain or "(unknown domain)",
+                "Reports": row.article_count,
+                "Not flagged as copies": row.non_duplicate_count,
+                "Detected copies": row.duplicate_count,
+                "Missing publication date": row.undated_count,
+                "Outside stories": row.unclustered_count,
+            }
+            for row in audit.sources
+        ]
+    )
+    st.caption(
+        f"Source groups {(selected - 1) * page_size + 1}–"
+        f"{(selected - 1) * page_size + len(audit.sources)} of {audit.source_group_count}. "
+        "Ordered by report count, then domain; unknown domains sort last on ties. "
+        "Pages are live views and may move during ingestion."
+    )
+    st.bar_chart(
+        frame.set_index("Source")[["Not flagged as copies", "Detected copies"]],
+        horizontal=True,
+        height=max(240, min(1000, len(frame) * 30)),
+        sort=False,
+        x_label="Source",
+        y_label="Stored reports — sources on this page",
+        color=["#67b7dc", "#e5ad62"],
+    )
+    st.dataframe(frame, hide_index=True, width="stretch")
+
+
 def page_health() -> None:
     st.header("Health")
     settings = get_settings()
@@ -661,6 +967,8 @@ def page_health() -> None:
             ),
         )
         cols[3].metric("Version", __version__)
+
+        render_corpus_coverage(session)
 
         st.subheader("Models and configuration")
         settings_frame = pd.DataFrame(

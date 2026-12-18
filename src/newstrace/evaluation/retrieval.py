@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -46,10 +46,14 @@ class ChronologicalSplit:
 def chronological_split(
     articles: Sequence[Article], *, fit_fraction: float = 0.6, validation_fraction: float = 0.2
 ) -> ChronologicalSplit:
-    """Split articles by publication time into 60 / 20 / 20 by default."""
+    """Split articles by publication time into 60 / 20 / 20 by default.
+
+    Undated articles sort first, with article ids breaking ties. This preserves
+    the existing missing-date policy; it does not infer their publication times.
+    """
     ordered = sorted(
         articles,
-        key=lambda a: (ensure_utc(a.published_at) or datetime.min.replace(tzinfo=None), a.id),
+        key=lambda a: (ensure_utc(a.published_at) or datetime.min.replace(tzinfo=UTC), a.id),
     )
     n = len(ordered)
     if n == 0:
@@ -145,7 +149,11 @@ def evaluate_rankings(
     *,
     baseline: Mapping[str, Sequence[int]] | None = None,
 ) -> tuple[RetrievalMetrics, list[dict[str, object]]]:
-    """Aggregate metrics plus a per-query breakdown."""
+    """Aggregate metrics plus a per-query breakdown.
+
+    Mapping keys are opaque query identities shared by rankings, judgments and
+    baseline. Use stable query IDs when distinct queries can have identical text.
+    """
     rows: list[dict[str, object]] = []
     for query, ranked in rankings.items():
         relevant = judgments.get(query, set())
