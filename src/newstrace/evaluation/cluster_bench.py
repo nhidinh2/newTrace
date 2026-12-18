@@ -47,6 +47,7 @@ from sqlalchemy.orm import Session
 from newstrace.clustering.online import OnlineClusterer, default_threshold
 from newstrace.config import Settings, get_settings
 from newstrace.evaluation.clustering import evaluate_clustering
+from newstrace.evaluation.text_overlap import audit_text_overlap, render_text_overlap
 from newstrace.logging import get_logger
 from newstrace.models import Article, Base, StoryCluster
 from newstrace.representations.embedder import Embedder, get_embedder
@@ -87,6 +88,7 @@ class ClusterBenchConfig:
     window_hours: int | None = None
     max_documents: int | None = None
     seed: int = 549
+    fail_on_text_overlap: bool = False
 
     def __post_init__(self) -> None:
         if self.tune and (
@@ -503,6 +505,8 @@ def run_cluster_bench(
     """
     settings = settings or get_settings()
     config = config or ClusterBenchConfig()
+    if config.fail_on_text_overlap and not config.tune:
+        raise ValueError("fail_on_text_overlap requires dev tuning; use the standalone text audit")
     set_global_seed(config.seed)
     test_input = _load_split(config, "test", settings)
     test = test_input.documents
@@ -522,6 +526,11 @@ def run_cluster_bench(
             )
     inputs = {"test": test_input.audit, "dev": dev_input.audit if dev_input else None}
     truncated = any(item and item["truncated"] for item in inputs.values())
+    text_audit = audit_text_overlap(test, dev if config.tune else None)
+    if text_audit["cross_split"]["groups"]:
+        logger.warning(render_text_overlap(text_audit))
+        if config.fail_on_text_overlap:
+            raise ValueError("dev/test normalized text overlap; inspect the standalone text audit")
     embedder = get_embedder(settings)
     shipped = default_threshold(settings)
     started = time.perf_counter()
@@ -573,6 +582,7 @@ def run_cluster_bench(
     return {
         "dataset": {
             "name": "priberam-2018",
+            "text_overlap_audit": text_audit,
             "language": config.language,
             "test": _describe(test),
             "dev": _describe(dev) if dev else None,
@@ -689,6 +699,8 @@ def render_table(metrics: dict[str, Any]) -> str:
                 f"{100 * row['pairwise_precision']:.1f} | {100 * row['pairwise_recall']:.1f} | "
                 f"{int(row['predicted_clusters'])} |"
             )
+    if dataset.get("text_overlap_audit"):
+        lines += ["", render_text_overlap(dataset["text_overlap_audit"]).replace("\n", "\n\n")]
     lines.append("")
     for note in metrics.get("notes", []):
         lines.append(f"- {note}")
