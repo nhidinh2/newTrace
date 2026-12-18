@@ -332,3 +332,28 @@ corroboration, and source counts do not establish truth. Full list in
 | Markov chains | PageRank as a stationary distribution | Convergence iterations, damping sensitivity |
 
 </details>
+
+### Inspect clustering benchmark text overlap
+
+Different document IDs can still hide the same article in both dev and test.
+Audit downloaded splits offline before tuning:
+
+```bash
+scripts/run.sh python scripts/audit_cluster_text.py \
+  --data-dir data/cluster_bench --language eng \
+  --output artifacts/cluster-text-audit.json --fail-on-overlap
+```
+
+The JSON includes full selected-population counts and bounded ID/label samples
+for repeated text, conflicting labels within a split, and dev/test overlap.
+`--max-groups 0` keeps counts without examples; `--max-documents N` audits only
+that chronological prefix of each language stream. The command never initializes
+an encoder or database. Exit codes: 0 for a completed diagnostic audit (or a clean
+strict audit), 1 for overlap with `--fail-on-overlap`, 2 for input/output errors.
+
+Normal benchmark runs now save these diagnostics in `metrics.json` and display
+counts in `results.md`. Add `--fail-on-text-overlap` to `run_cluster_bench.py` to
+stop before encoder initialization when selected dev/test text overlaps. This
+flag requires dev tuning; `--no-tune` reports cross-split overlap as not assessed.
+Default runs warn and retain every report. See [evaluation notes](docs/evaluation.md#clustering-text-overlap-audit)
+for the exact normalization and limits.

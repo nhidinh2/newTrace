@@ -391,3 +391,57 @@ labels to measure it against, so the live report's clustering table is empty
 rather than filled with the system grading its own homework.
 
 See [limitations](limitations.md) for what the data itself does not cover.
+
+## Clustering text overlap audit
+
+Document-ID disjointness does not establish text disjointness: syndication or
+reassigned IDs can place identical content in dev and test. The shared
+`evaluation.text_overlap` audit diagnoses the selected language streams before
+benchmark encoder initialization. `scripts/audit_cluster_text.py` runs it
+independently without encoding, clustering, downloading data or touching the
+application database. Its default is diagnostic; `--fail-on-overlap` exits 1 on
+cross-split overlap **after** writing the requested JSON so the examples remain
+reviewable. Invalid/unreadable data or unwritable output exits 2.
+
+The `nfkc-body-text-v1` fingerprint is SHA-256 of `normalize_unicode` applied to
+`Article.body_text`: headline punctuation and headline/body assembly match the
+benchmark's embedding input, then NFKC normalization, control-character removal
+and whitespace collapse apply. Case, accents, numbers and punctuation remain.
+This is a diagnostic equivalence rule, not a statement that every encoder
+produces equal vectors. Blank normalized inputs are counted separately and do
+not form duplicate groups. Title-only inputs remain eligible.
+
+For each split, totals include repeated text groups, every member of those
+groups, unordered same-text pairs and same-text pairs carrying different gold
+labels. Dev/test totals include shared text groups, affected documents in each
+split and the Cartesian pair count. Counts are computed from group sizes and
+label frequencies without enumerating pair products. Labels are scoped to each
+split; equal or different label strings across splits are never interpreted as
+agreement or conflict.
+
+JSON examples use digest order and up to five ID/label samples per split/group,
+ordered by ID then label. A retained within-split group with conflicting labels
+also includes one explicit different-label pair, even if the minority label is
+outside the five ID samples. `--max-groups` (0–100, default 10) bounds details in each
+category, with omitted counts; totals always cover all selected records. Raw
+article text is not copied into artifacts. The implementation indexes digests
+and references to loaded documents, using O(documents) auxiliary storage plus
+sorting, rather than quadratic pair storage. Input JSON files and the selected
+streams are still loaded in memory; example limits do not bound total process
+memory or input size.
+
+The benchmark stores `dataset.text_overlap_audit`, renders counts in Markdown
+and warns on cross-split overlap. Default scoring retains the original rows;
+`--fail-on-text-overlap` rejects overlaps before encoder initialization, weight
+fitting or scoring. `--no-tune` reads only test and records `not_assessed`, never
+`disjoint`; use the standalone audit to inspect both files without tuning.
+Existing historical metrics are unchanged and old reports remain renderable.
+
+`--max-documents` is a chronological prefix per split, not a full-file leakage
+claim. Language filtering also defines the audited population. No files are
+modified or deduplicated, no label is repaired, and no quality effect is inferred
+from an overlap count. Near-duplicates, paraphrases, short shared passages,
+tokenizer truncation and semantic/story overlap require separate evaluation.
+The normalization is deliberately conservative; clean counts do not establish
+an uncontaminated benchmark. Input reads are not a cross-file filesystem
+snapshot, and this audit is not an upstream dataset authenticity check.

@@ -46,9 +46,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--window-hours", type=int, default=None)
     parser.add_argument("--max-documents", type=int, default=None, help="Prefix of each stream")
+    parser.add_argument(
+        "--fail-on-text-overlap",
+        action="store_true",
+        help="Reject normalized dev/test text overlap before initializing the encoder",
+    )
     parser.add_argument("--seed", type=int, default=549)
     parser.add_argument("--artifacts-dir", default=None)
     args = parser.parse_args(argv)
+
+    if args.fail_on_text_overlap and args.no_tune:
+        parser.error("--fail-on-text-overlap requires dev tuning; use audit_cluster_text.py")
 
     settings = get_settings()
     configure_logging(settings.log_level)
@@ -63,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         window_hours=args.window_hours,
         max_documents=args.max_documents,
         seed=args.seed,
+        fail_on_text_overlap=args.fail_on_text_overlap,
     )
 
     if args.download:
@@ -71,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         metrics = run_cluster_bench(config, settings=settings)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]{exc}[/red]")
         return 1
 
