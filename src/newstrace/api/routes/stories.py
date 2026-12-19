@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -19,9 +20,11 @@ from newstrace.models import StoryCluster
 from newstrace.schemas import (
     ClaimsResponse,
     StoryDetailResponse,
+    StorySourceArrivalsResponse,
     StorySummaryResponse,
     TimelineResponse,
 )
+from newstrace.source_arrivals import build_source_arrivals
 from newstrace.stories import build_timeline, list_stories, load_story
 
 router = APIRouter(tags=["stories"])
@@ -76,6 +79,16 @@ def get_timeline(
         display_title=bundle.story.display_title,
         entries=[timeline_entry_to_schema(e) for e in entries],
     )
+
+
+@router.get("/stories/{story_id}/source-arrivals", response_model=StorySourceArrivalsResponse)
+def get_source_arrivals(
+    story_id: int, session: Session = Depends(get_db)
+) -> StorySourceArrivalsResponse:
+    bundle = load_story(session, story_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"story {story_id} not found")
+    return StorySourceArrivalsResponse(story_id=story_id, **asdict(build_source_arrivals(bundle)))
 
 
 @router.get("/stories/{story_id}/claims", response_model=ClaimsResponse)

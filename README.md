@@ -32,6 +32,13 @@ independent source rather than nine.
 The Timeline tab includes daily reporting activity in UTC, with near-duplicates
 in a separate series. These are article counts, not independent-source counts.
 Undated articles are counted separately and remain in the report list below.
+Switch **Activity view → Source arrivals** to see when additional source domains
+appear, rather than how often existing sources publish. A cumulative UTC chart
+and downloadable table link to each domain's earliest dated report. Flagged
+copies and missing domains are excluded with explicit counts; undated-only
+domains stay in the table outside the curve. Domains measure observed coverage
+breadth, not verified independence or original reporting. The same read-only
+data is available at `GET /stories/{story_id}/source-arrivals`.
 
 ## Quickstart
 
