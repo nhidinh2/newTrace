@@ -30,6 +30,7 @@ from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
 from newstrace.search import SearchFilters, SearchRequest
 from newstrace.search import search as run_search
+from newstrace.source_arrivals import build_source_arrivals, source_arrivals_csv
 from newstrace.stories import (
     StoryArticles,
     build_story_activity,
@@ -110,6 +111,8 @@ def fmt_time(value: datetime | None) -> str:
 # metrics are mapped explicitly rather than guessed at, because a generic
 # prettifier turns "ndcg_at_10" into "Ndcg At 10".
 COLUMN_LABELS = {
+    "First observed (UTC)": "First observed (UTC)",
+    "Latest observed (UTC)": "Latest observed (UTC)",
     **{
         f"ci_{metric}{delta}_{stat}": f"{label}{comparison} · {stat_label}"
         for metric, label in (
@@ -322,8 +325,17 @@ def page_top_stories() -> None:
 
 def render_story_activity(bundle: StoryArticles) -> None:
     """A compact view of publication volume before the individual reports."""
-    activity = build_story_activity(bundle)
     st.markdown("#### Reporting activity")
+    view = st.radio(
+        "Activity view",
+        ["Article volume", "Source arrivals"],
+        horizontal=True,
+        key=f"activity-view-{bundle.story.id}",
+    )
+    if view == "Source arrivals":
+        render_source_arrivals(bundle)
+        return
+    activity = build_story_activity(bundle)
     if activity.days:
         frame = pd.DataFrame(
             [
@@ -391,6 +403,97 @@ def render_story_activity(bundle: StoryArticles) -> None:
             f"{activity.undated_report_count}, near-duplicates {activity.undated_duplicate_count}. "
             "These articles remain available below."
         )
+
+
+def render_source_arrivals(bundle: StoryArticles) -> None:
+    arrivals = build_source_arrivals(bundle)
+    cols = st.columns(3)
+    cols[0].metric("Observed domains", len(arrivals.sources))
+    cols[1].metric("Domains with dates", len(arrivals.sources) - arrivals.undated_only_domain_count)
+    cols[2].metric("Undated-only domains", arrivals.undated_only_domain_count)
+    st.caption(arrivals.note)
+    if arrivals.days:
+        frame = pd.DataFrame(
+            [
+                {
+                    "Publication day (UTC)": day.day.isoformat(),
+                    "UTC day": day.day.isoformat(),
+                    "New domains": day.new_domain_count,
+                    "Observed domains": day.cumulative_domain_count,
+                }
+                for day in arrivals.days
+            ]
+        )
+        st.vega_lite_chart(
+            frame,
+            {
+                "height": 260,
+                "mark": {
+                    "type": "line",
+                    "interpolate": "step-after",
+                    "point": {"color": "#D99A6C", "filled": True, "size": 45},
+                    "color": "#C9774F",
+                },
+                "encoding": {
+                    "x": {
+                        "field": "Publication day (UTC)",
+                        "type": "temporal",
+                        "scale": {"type": "utc"},
+                        "title": "Publication day (UTC)",
+                        "axis": {"format": "%d %b", "tickMinStep": 86400000},
+                    },
+                    "y": {
+                        "field": "Observed domains",
+                        "type": "quantitative",
+                        "scale": {"zero": True},
+                        "axis": {"tickMinStep": 1},
+                        "title": "Cumulative dated domains",
+                    },
+                    "tooltip": [
+                        {"field": "UTC day", "type": "nominal"},
+                        {"field": "New domains", "type": "quantitative"},
+                        {"field": "Observed domains", "type": "quantitative"},
+                    ],
+                },
+            },
+            width="stretch",
+        )
+    else:
+        st.info("No dated reports with known domains available for the source-arrival chart.")
+    st.caption(
+        f"Excluded: {arrivals.excluded_duplicate_count} flagged copies and "
+        f"{arrivals.unknown_domain_report_count} non-duplicate reports without a source domain. "
+        "Undated-only domains appear in the table, outside the dated curve."
+    )
+    if not arrivals.sources:
+        return
+    frame = pd.DataFrame(
+        [
+            {
+                "Source": source.source_domain,
+                "url": source.first_article_url,
+                "First observed (UTC)": fmt_time(source.first_published_at),
+                "Latest observed (UTC)": fmt_time(source.last_published_at),
+                "Reports": source.article_count,
+                "Undated reports": source.undated_count,
+                "Article": source.first_article_id,
+                "Report title": source.first_article_title,
+            }
+            for source in arrivals.sources
+        ]
+    )
+    st.dataframe(frame, hide_index=True, width="stretch", column_config=column_config(frame))
+    st.caption(
+        "Links open the earliest dated report per domain. For undated-only domains, "
+        "the smallest article ID supplies a reference link, without a publication-order claim."
+    )
+    st.download_button(
+        "Download source arrivals (CSV)",
+        source_arrivals_csv(arrivals),
+        f"newstrace-story-{bundle.story.id}-source-arrivals.csv",
+        mime="text/csv",
+        key=f"source-arrivals-download-{bundle.story.id}",
+    )
 
 
 def page_story_detail() -> None:

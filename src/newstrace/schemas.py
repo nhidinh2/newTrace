@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from newstrace.source_arrivals import SOURCE_ARRIVAL_NOTE
 from newstrace.summarization.base import Evidence, StorySummary, SummaryStatement
 
 # What a search may ask for, and what the dimensionality sweep can fit. BM25
@@ -135,6 +136,33 @@ class TimelineResponse(BaseModel):
         "Ordering reflects publication timestamps in this dataset only; the earliest "
         "available report is not proof of who reported a claim first."
     )
+
+
+class SourceArrivalResponse(BaseModel):
+    source_domain: str
+    first_published_at: datetime | None
+    last_published_at: datetime | None
+    article_count: int
+    undated_count: int
+    first_article_id: int
+    first_article_title: str
+    first_article_url: str
+
+
+class DailySourceArrivalResponse(BaseModel):
+    day: date
+    new_domain_count: int
+    cumulative_domain_count: int
+
+
+class StorySourceArrivalsResponse(BaseModel):
+    story_id: int
+    sources: list[SourceArrivalResponse]
+    days: list[DailySourceArrivalResponse]
+    undated_only_domain_count: int
+    unknown_domain_report_count: int
+    excluded_duplicate_count: int
+    note: str = SOURCE_ARRIVAL_NOTE
 
 
 class ClaimEvidenceResponse(BaseModel):

@@ -278,3 +278,28 @@ the stored article population and groups domains. The two reads are live views
 under the caller's database isolation; concurrent ingestion can move pages or
 make totals and rows momentarily differ. No background cache, external request,
 model initialization or database migration is required by the audit service.
+
+## Story source arrivals
+
+`source_arrivals.build_source_arrivals` powers the Timeline activity toggle and
+`GET /stories/{story_id}/source-arrivals`. It groups current non-duplicate story
+members by trimmed, lowercased source domain, returning earliest/latest known
+UTC publication times, report/undated counts and a cited reference article.
+Equal publication timestamps choose the smallest article ID; undated-only
+domains sort last and use the smallest ID for a reference without asserting
+publication order. Flagged copies and blank domains are counted separately.
+Sources with both dated and undated reports enter the curve at their earliest
+known date; undated reports cannot establish an earlier arrival.
+
+Daily points contain new and cumulative dated-domain counts on observed dated
+reporting days of eligible sources. Repeated reports produce plateaus; no
+calendar gap filling or retrieval-time substitution occurs. The UI uses a
+step-after curve with visible observation points and exports the full source
+table as CSV, preserving exact UTC timestamps and prefixing formula-like text
+cells with an apostrophe for spreadsheet safety. This read-only view does not
+change stored domain keys, duplicate flags, membership or the existing
+article-volume chart. It runs without model
+inference, with O(articles) working memory and O(articles log articles) sorting,
+and loads the whole story through the existing service. Live changes require a
+refresh; domains are not proof of independent ownership, truth or coverage
+completeness.
