@@ -288,6 +288,12 @@ def test_cli_exports_recomputable_query_records(tmp_path: Path, max_queries: int
     ]
     assert "per_query" not in metrics  # detailed records live in the JSONL file
     assert metrics["dataset"]["queries"] == max_queries
+    audit = metrics["dataset"]["input_audit"]
+    assert audit["selected_queries"] == max_queries
+    assert audit["positive_queries"] == 2
+    assert audit["queries_truncated"] == (max_queries < 2)
+    assert not audit["documents_truncated"]
+    assert audit["all_positive_references_resolved"]
     assert len(records) == len(metrics["results"]) * max_queries
     baseline_rankings = None
     baseline_rows = None
@@ -317,3 +323,4 @@ def test_cli_exports_recomputable_query_records(tmp_path: Path, max_queries: int
     table = (outdir / "results.md").read_text(encoding="utf-8")
     assert "| queries |" in table
     assert "per_query.jsonl" in table
+    assert ("Limited run" in table) == (max_queries < 2)

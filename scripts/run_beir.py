@@ -44,27 +44,25 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(settings.log_level)
     set_global_seed(args.seed)
 
-    config = BeirConfig(
-        dataset=args.dataset,
-        data_dir=args.data_dir,
-        methods=[m.strip() for m in args.methods.split(",") if m.strip()],
-        dimensions=[int(d) for d in args.dimensions.split(",") if d.strip()],
-        split=args.split,
-        top_k=args.top_k,
-        max_documents=args.max_documents,
-        max_queries=args.max_queries,
-        include_tfidf=not args.no_tfidf,
-        seed=args.seed,
-    )
-
-    if args.download:
-        console.print(f"Downloading [bold]{config.dataset}[/bold] (this needs the network)...")
-        download(config, settings)
-
     try:
+        config = BeirConfig(
+            dataset=args.dataset,
+            data_dir=args.data_dir,
+            methods=[m.strip() for m in args.methods.split(",") if m.strip()],
+            dimensions=[int(d) for d in args.dimensions.split(",") if d.strip()],
+            split=args.split,
+            top_k=args.top_k,
+            max_documents=args.max_documents,
+            max_queries=args.max_queries,
+            include_tfidf=not args.no_tfidf,
+            seed=args.seed,
+        )
+        if args.download:
+            console.print(f"Downloading [bold]{config.dataset}[/bold] (this needs the network)...")
+            download(config, settings)
         metrics = run_beir(config, settings=settings)
-    except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[red]{exc}[/red]")
+    except (OSError, ValueError) as exc:
+        console.print(f"BEIR input error: {exc}", style="red", markup=False, soft_wrap=True)
         return 1
 
     root = Path(args.artifacts_dir or settings.resolve(settings.artifacts_dir))

@@ -317,4 +317,6 @@ page.run()
     assert not test.exception
     assert test.header[0].value == "Story"
     assert test.selectbox[0].value == test.session_state["story_id"]
-    assert test.query_params["story"] == [str(test.session_state["story_id"])]
+    # AppTest versions expose query parameters as scalars or one-element lists.
+    story_id = str(test.session_state["story_id"])
+    assert test.query_params["story"] in (story_id, [story_id])

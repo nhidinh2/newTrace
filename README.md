@@ -374,6 +374,14 @@ The BEIR and clustering-benchmark downloads are the only networked steps in
 this repository, and both are opt-in. `nfcorpus` and `arguana` are the same
 flag away; running them would turn one benchmark result into a pattern.
 
+BEIR runs validate full input files before embedding: missing positive-judgment
+references, duplicate IDs/pairs and malformed records fail instead of silently
+changing the scoring population. JSON and Markdown include file fingerprints,
+full/selected counts and an explicit **Limited run** status when records are
+omitted. Corpus limits retain every relevant document for selected queries and
+can exceed the requested budget; reduced pools remain different retrieval
+tasks. See [the BEIR input protocol](docs/evaluation.md#public-benchmark-beir).
+
 ## How it works
 
 ```

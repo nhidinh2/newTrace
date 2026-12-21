@@ -26,10 +26,12 @@ only part of this project that needs the network, and it is opt-in.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
+import math
 import time
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,6 +68,9 @@ class BeirConfig:
     fit_fraction: float = 0.6
     seed: int = 549
 
+    def __post_init__(self) -> None:
+        _validate_selection(self)
+
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -78,7 +83,8 @@ class BeirDataset:
     query_ids: list[str]
     queries: list[str]
     # query id -> {doc id: graded relevance}
-    qrels: dict[str, dict[str, int]]
+    qrels: dict[str, dict[str, float]]
+    input_audit: dict[str, Any] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return len(self.doc_ids)
@@ -117,8 +123,80 @@ def download(config: BeirConfig, settings: Settings | None = None) -> Path:
     return target
 
 
+def _validate_selection(config: BeirConfig) -> None:
+    for name in ("max_documents", "max_queries", "top_k"):
+        value = getattr(config, name)
+        if value is None and name != "top_k":
+            continue
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if (
+        isinstance(config.fit_fraction, bool)
+        or not isinstance(config.fit_fraction, (int, float))
+        or not math.isfinite(config.fit_fraction)
+        or not 0 < config.fit_fraction <= 1
+    ):
+        raise ValueError("fit_fraction must be finite and in (0, 1]")
+
+
+def _input_lines(path: Path, hashes: dict[str, str], key: str) -> Iterator[str]:
+    """Hash the exact bytes consumed, including blank lines and line endings."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for line_number, raw in enumerate(handle, 1):
+            digest.update(raw)
+            try:
+                yield raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{path} line {line_number}: invalid UTF-8") from exc
+    hashes[key] = digest.hexdigest()
+
+
+def _jsonl_records(path: Path, hashes: dict[str, str]) -> Iterator[tuple[str, dict[str, Any]]]:
+    for line_number, line in enumerate(_input_lines(path, hashes, path.name), 1):
+        if not line.strip():
+            continue
+        context = f"{path} line {line_number}"
+        try:
+            record = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"{context}: invalid JSON") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"{context}: expected a JSON object")
+        yield context, record
+
+
+def _identifier(value: object, context: str, kind: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{context}: {kind} ID must be a nonempty string")
+    # IDs are opaque: do not silently trim or coerce them to another identity.
+    return value
+
+
+def _text(record: dict[str, Any], key: str, context: str, *, nullable: bool = False) -> str:
+    value = record.get(key, "")
+    if value is None and nullable:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{context}: {key} must be a string")
+    return value
+
+
+def _missing_references(missing: set[str], path: Path, kind: str) -> None:
+    if missing:
+        examples = ", ".join(repr(item) for item in sorted(missing)[:5])
+        raise ValueError(
+            f"{path}: missing {len(missing)} positive-qrel {kind} IDs (first five: {examples})"
+        )
+
+
 def load_dataset(config: BeirConfig, settings: Settings | None = None) -> BeirDataset:
-    """Read a BEIR dataset from disk."""
+    """Validate full input files before selecting a query/corpus prefix.
+
+    All positive references must resolve even outside the requested prefixes.
+    Nonpositive judgments are counted but excluded from binary relevance.
+    """
+    _validate_selection(config)
     root = dataset_dir(config, settings)
     corpus_path = root / "corpus.jsonl"
     queries_path = root / "queries.jsonl"
@@ -130,43 +208,70 @@ def load_dataset(config: BeirConfig, settings: Settings | None = None) -> BeirDa
                 f"--dataset {config.dataset}` first (this step needs the network)."
             )
 
-    qrels: dict[str, dict[str, int]] = {}
-    with qrels_path.open(encoding="utf-8") as handle:
-        reader = csv.reader(handle, delimiter="\t")
-        header = next(reader, None)
-        if header and header[0].strip() in ("query-id", "query_id"):
-            pass  # header consumed
-        else:
-            handle.seek(0)
-            reader = csv.reader(handle, delimiter="\t")
+    hashes: dict[str, str] = {}
+    qrels: dict[str, dict[str, float]] = {}
+    seen_pairs: set[tuple[str, str]] = set()
+    positive_qrels = 0
+    reader = csv.reader(
+        _input_lines(qrels_path, hashes, f"qrels/{config.split}.tsv"),
+        delimiter="\t",
+        strict=True,
+    )
+    first = True
+    try:
         for row in reader:
-            if len(row) < 3:
+            if not row:
                 continue
-            query_id, doc_id, score = row[0].strip(), row[1].strip(), row[2].strip()
+            if first and [cell.strip() for cell in row] in (
+                ["query-id", "corpus-id", "score"],
+                ["query_id", "corpus_id", "score"],
+            ):
+                first = False
+                continue
+            first = False
+            context = f"{qrels_path} line {reader.line_num}"
+            if len(row) != 3:
+                raise ValueError(f"{context}: expected three tab-separated qrel fields")
+            query_id = _identifier(row[0], context, "query")
+            doc_id = _identifier(row[1], context, "document")
             try:
-                graded = int(float(score))
-            except ValueError:
-                continue
+                graded = float(row[2])
+            except ValueError as exc:
+                raise ValueError(f"{context}: score must be finite numeric relevance") from exc
+            if not math.isfinite(graded):
+                raise ValueError(f"{context}: score must be finite numeric relevance")
+            pair = (query_id, doc_id)
+            if pair in seen_pairs:
+                raise ValueError(f"{context}: duplicate qrel pair {pair!r}")
+            seen_pairs.add(pair)
             if graded > 0:
                 qrels.setdefault(query_id, {})[doc_id] = graded
+                positive_qrels += 1
+    except csv.Error as exc:
+        raise ValueError(f"{qrels_path} line {reader.line_num}: invalid TSV") from exc
+
+    if not qrels:
+        raise ValueError(f"{qrels_path}: no positive relevance judgments")
 
     judged_queries = set(qrels)
     query_ids: list[str] = []
     queries: list[str] = []
     seen_query_ids: set[str] = set()
-    with queries_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            record = json.loads(line)
-            if record["_id"] in judged_queries:
-                if record["_id"] in seen_query_ids:
-                    raise ValueError(f"duplicate judged query ID: {record['_id']!r}")
-                seen_query_ids.add(record["_id"])
-                query_ids.append(record["_id"])
-                queries.append(record.get("text", ""))
-    if config.max_queries:
+    for context, record in _jsonl_records(queries_path, hashes):
+        query_id = _identifier(record.get("_id"), context, "query")
+        if query_id in seen_query_ids:
+            kind = "judged query" if query_id in judged_queries else "query"
+            raise ValueError(f"{context}: duplicate {kind} ID: {query_id!r}")
+        seen_query_ids.add(query_id)
+        text = _text(record, "text", context)
+        if query_id in judged_queries:
+            query_ids.append(query_id)
+            queries.append(text)
+    _missing_references(judged_queries - seen_query_ids, queries_path, "query")
+    all_required = {doc for query in qrels.values() for doc in query}
+    if config.max_queries is not None:
         query_ids, queries = query_ids[: config.max_queries], queries[: config.max_queries]
-        judged_queries = set(query_ids)
-        qrels = {q: v for q, v in qrels.items() if q in judged_queries}
+    qrels = {qid: qrels[qid] for qid in query_ids}
 
     # Every judged document stays in the pool even when --max-documents trims
     # the corpus: dropping a relevant document would inflate every method's
@@ -174,19 +279,39 @@ def load_dataset(config: BeirConfig, settings: Settings | None = None) -> BeirDa
     required = {doc for query in qrels.values() for doc in query}
     doc_ids: list[str] = []
     documents: list[str] = []
-    with corpus_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            record = json.loads(line)
-            doc_id = record["_id"]
-            title = (record.get("title") or "").strip()
-            body = (record.get("text") or "").strip()
-            over_budget = config.max_documents and len(doc_ids) >= config.max_documents
-            if over_budget and doc_id not in required:
-                continue
-            doc_ids.append(doc_id)
-            documents.append(f"{title}. {body}" if title else body)
+    seen_doc_ids: set[str] = set()
+    for context, record in _jsonl_records(corpus_path, hashes):
+        doc_id = _identifier(record.get("_id"), context, "document")
+        if doc_id in seen_doc_ids:
+            raise ValueError(f"{context}: duplicate document ID: {doc_id!r}")
+        seen_doc_ids.add(doc_id)
+        title = _text(record, "title", context, nullable=True).strip()
+        body = _text(record, "text", context, nullable=True).strip()
+        over_budget = config.max_documents is not None and len(doc_ids) >= config.max_documents
+        if over_budget and doc_id not in required:
+            continue
+        doc_ids.append(doc_id)
+        documents.append(f"{title}. {body}" if title else body)
+    _missing_references(all_required - seen_doc_ids, corpus_path, "document")
 
-    return BeirDataset(config.dataset, doc_ids, documents, query_ids, queries, qrels)
+    audit = {
+        "schema_version": 1,
+        "file_sha256": hashes,
+        "corpus_documents": len(seen_doc_ids),
+        "query_records": len(seen_query_ids),
+        "positive_queries": len(judged_queries),
+        "unjudged_queries": len(seen_query_ids - judged_queries),
+        "qrel_rows": len(seen_pairs),
+        "positive_qrels": positive_qrels,
+        "nonpositive_qrels": len(seen_pairs) - positive_qrels,
+        "selected_documents": len(doc_ids),
+        "selected_queries": len(query_ids),
+        "selected_positive_qrels": sum(len(v) for v in qrels.values()),
+        "documents_truncated": len(doc_ids) < len(seen_doc_ids),
+        "queries_truncated": len(query_ids) < len(judged_queries),
+        "all_positive_references_resolved": True,
+    }
+    return BeirDataset(config.dataset, doc_ids, documents, query_ids, queries, qrels, audit)
 
 
 def _embed(texts: Sequence[str], embedder: Embedder, *, batch_size: int = 256) -> np.ndarray:
@@ -226,9 +351,7 @@ def run_beir(
     # Graded scores are binarised because the aggregate metrics take a set.
     judgments: dict[str, set[int]] = {}
     for query_id in dataset.query_ids:
-        relevant = {
-            row_by_doc[doc_id] for doc_id in dataset.qrels.get(query_id, {}) if doc_id in row_by_doc
-        }
+        relevant = {row_by_doc[doc_id] for doc_id in dataset.qrels[query_id]}
         if relevant:
             judgments[query_id] = relevant
     queries = [
@@ -353,12 +476,21 @@ def run_beir(
             "judgment_source": "human (BEIR qrels, binarised)",
             "embedding_model": embedder.name,
             "embed_seconds": round(embed_seconds, 2),
+            "input_audit": dataset.input_audit,
         },
         "config": config.as_dict(),
         "results": results,
         "per_query": per_query,
         "notes": [
             "Relevance is binarised: a graded qrel of 2 counts the same as 1.",
+            "Every positive qrel resolves in the full input files before limits are applied. "
+            "Nonpositive qrels are counted but excluded from relevance; queries without "
+            "positive qrels are not scored.",
+            "Document limits retain all positive-qrel documents for selected queries and "
+            "may be exceeded. A reduced candidate pool changes retrieval difficulty; "
+            "limited runs are not full-dataset benchmark results.",
+            "Input SHA-256 fingerprints identify the exact local bytes read, not upstream "
+            "authenticity or model weights. Files are read separately, not as an atomic snapshot.",
             "Queries are scored and paired by BEIR query ID; identical text does not merge "
             "distinct judgments. per_query.jsonl records each configuration's query scores "
             "and document IDs.",
@@ -377,10 +509,48 @@ def render_table(metrics: dict[str, Any]) -> str:
         f"{dataset.get('documents', 0)} documents, {dataset.get('queries', 0)} judged queries, "
         f"embedder `{dataset.get('embedding_model', '?')}`.",
         "",
-        "| Retrieval | dim | queries | nDCG@10 | Recall@10 | top-10 overlap | Index | p95 | "
-        "delta nDCG vs full (95% CI) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    audit = dataset.get("input_audit")
+    if audit:
+        limited = audit["documents_truncated"] or audit["queries_truncated"]
+        lines.extend(
+            [
+                "## Input audit",
+                "",
+                (
+                    "**Limited run — not a full-dataset benchmark result.**"
+                    if limited
+                    else "Full dataset selection: all positive-judged queries and corpus documents."
+                ),
+                "",
+                "| Population | Full input | Selected |",
+                "| --- | ---: | ---: |",
+                f"| Corpus documents | {audit['corpus_documents']} | "
+                f"{audit['selected_documents']} |",
+                f"| Positive-judged queries | {audit['positive_queries']} | "
+                f"{audit['selected_queries']} |",
+                f"| Positive qrels | {audit['positive_qrels']} | "
+                f"{audit['selected_positive_qrels']} |",
+                "",
+                f"All positive references resolved. {audit['unjudged_queries']} query records "
+                f"without positive judgments were not scored; {audit['nonpositive_qrels']} "
+                "nonpositive qrels were excluded from binary relevance.",
+                "",
+                "Input file SHA-256:",
+                "",
+            ]
+        )
+        lines.extend(f"- `{name}`: `{digest}`" for name, digest in audit["file_sha256"].items())
+        lines.append("")
+    else:
+        lines.extend(["Input audit unavailable for this historical artifact.", ""])
+    lines.extend(
+        [
+            "| Retrieval | dim | queries | nDCG@10 | Recall@10 | top-10 overlap | Index | p95 | "
+            "delta nDCG vs full (95% CI) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for row in metrics.get("results", []):
         delta = (row.get("intervals") or {}).get("ndcg_at_10_delta")
         ci = (

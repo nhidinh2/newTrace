@@ -409,6 +409,40 @@ compact. Query text and document IDs come from the input dataset, so review them
 before sharing artifacts from private datasets. Repeated wording still counts
 once per ID; the bootstrap does not model dependence between related queries.
 
+**Input integrity.** Before initializing an encoder, the loader validates the
+full selected qrels split, `queries.jsonl` and `corpus.jsonl`, including records
+beyond requested limits. Every positive qrel must resolve to a query and a
+document. Missing references, duplicate corpus/query IDs or qrel pairs,
+malformed JSON/TSV, invalid consumed field types and nonfinite/nonnumeric scores
+are errors with file/line context. IDs are nonempty strings and retain their
+exact spelling. Missing/null corpus title and text retain the existing empty
+string normalization; supplied query text must be a string. Blank lines are
+ignored. Qrels accept a three-column header (hyphens or underscores) or no
+header. Positive numeric scores, including fractional values, become binary
+relevance; finite zero/negative scores are counted but excluded. Only positive
+qrels require resolved references. Query records without positive qrels are
+counted but not scored. A split without positive judgments fails. The CLI
+returns exit 1 with a readable input error and no new success artifacts.
+
+`dataset.input_audit` in `metrics.json` and the Markdown input table distinguish
+full and selected document/query/positive-qrel populations, excluded
+nonpositive judgments and unjudged queries. SHA-256 hashes identify the exact
+bytes read from all three local files; they do not authenticate an upstream
+release, model weights or labels. Reads are sequential rather than an atomic
+snapshot. Validation tracks IDs and qrel pairs in memory, so limits reduce
+embedding work and selected text storage, not full-file validation or ID memory.
+
+`--max-queries` selects the first positive-judged queries in query-file order.
+`--max-documents` keeps the initial corpus prefix plus **all** positively judged
+documents for those queries, in corpus-file order; the retained count can
+exceed the requested budget. Limits must be positive integers; actual omitted
+records determine the truncation flags. Any actual query or corpus truncation
+labels the report **Limited run**, because a smaller candidate pool or query
+population changes the task. Complete judgments prevent denominator shrinkage;
+they do not make a reduced corpus comparable to the full public benchmark.
+Historical artifacts without this audit are explicitly marked unavailable
+when rendered. No committed benchmark measurements have been regenerated.
+
 One run is committed: [`experiments/beir-scifact`](experiments/beir-scifact),
 300 human-judged queries over 5,183 documents. It reverses the live sweep's
 compression result -- every dimension below 256 is worse than the baseline by
