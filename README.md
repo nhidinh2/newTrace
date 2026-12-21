@@ -320,6 +320,17 @@ eligible pools; the historical sample above is not an exhaustive guarantee.
 Existing duplicate labels are preserved. See [the candidate policy](docs/architecture.md)
 for window, ranking and threshold details.
 
+New ingestion runs record duplicate-search settings and diagnostics. The Health
+page shows near-duplicate checks, candidate comparisons, truly truncated checks,
+and truncated checks that found no match. The CLI prints the same counters;
+`/ingestion/runs`, `/ingestion/runs/{id}` and `/health` expose the saved audit as
+`duplicate_detection`. One extra candidate ID distinguishes an exactly-full
+pool from actual truncation without scoring more than the budget. Review
+unmatched truncated checks using the first 10 input links saved with the audit
+and shown in the Health page/CLI. Increasing
+`NEWSTRACE_NEAR_DUPLICATE_MAX_CANDIDATES` costs more work and does not establish
+independent reporting. Historical runs show diagnostics as unavailable, not zero.
+
 BM25 over SQLite's FTS5 is available as `--method bm25`, and is what the
 `entity` filter now uses instead of lowercasing every article body in Python.
 

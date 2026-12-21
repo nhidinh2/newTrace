@@ -317,4 +317,9 @@ page.run()
     assert not test.exception
     assert test.header[0].value == "Story"
     assert test.selectbox[0].value == test.session_state["story_id"]
-    assert test.query_params["story"] == [str(test.session_state["story_id"])]
+    # Streamlit versions expose AppTest query parameters as a scalar or a list.
+    story_param = test.query_params["story"]
+    assert story_param in (
+        str(test.session_state["story_id"]),
+        [str(test.session_state["story_id"])],
+    )

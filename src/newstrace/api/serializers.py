@@ -161,6 +161,7 @@ def run_to_schema(run: IngestionRun) -> IngestionRunResponse:
         errors=run.errors or {},
         git_commit=run.git_commit,
         random_seed=run.random_seed,
+        duplicate_detection=(run.config or {}).get("duplicate_detection"),
     )
 
 

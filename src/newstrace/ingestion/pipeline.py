@@ -18,7 +18,11 @@ from sqlalchemy.orm import Session
 
 from newstrace.config import Settings, get_settings, load_source_policy, load_topics
 from newstrace.ingestion.base import IngestionResult, RawArticle
-from newstrace.ingestion.deduplicate import DuplicateDetector, index_article
+from newstrace.ingestion.deduplicate import (
+    DEFAULT_EXCERPT_THRESHOLD,
+    DuplicateDetector,
+    index_article,
+)
 from newstrace.ingestion.normalize import NormalizedArticle, normalize_article
 from newstrace.logging import get_logger
 from newstrace.models import Article, EmbeddingRecord, IngestionRun
@@ -56,6 +60,13 @@ def _open_run(session: Session, options: IngestOptions, settings: Settings) -> I
             "cluster_threshold": settings.cluster_threshold,
             "cluster_window_hours": settings.cluster_window_hours,
             "embedding_model": settings.embedding_model,
+            "duplicate_detection": {
+                "title_threshold": settings.near_duplicate_title_threshold,
+                "excerpt_threshold": DEFAULT_EXCERPT_THRESHOLD,
+                "window_hours": settings.near_duplicate_window_hours,
+                "max_candidates": settings.near_duplicate_max_candidates,
+                "diagnostics": None,
+            },
         },
     )
     session.add(run)
@@ -138,6 +149,11 @@ def persist_articles(
 
         try:
             verdict = detector.check(normalized)
+            result.duplicate_detection.record(
+                detector.last_diagnostics,
+                is_duplicate=verdict.is_duplicate,
+                canonical_url=normalized.canonical_url,
+            )
             if verdict.reason == "canonical_url":
                 # Already stored: idempotent re-ingestion, not a new duplicate row.
                 # A later adapter may still carry richer metadata (GDELT's artlist
@@ -257,6 +273,14 @@ def run_ingestion(
     run.duplicate_count = result.duplicates
     run.skipped_count = result.skipped
     run.failure_count = result.failures
+    # Replace the JSON value so SQLAlchemy persists the nested audit update.
+    run.config = {
+        **run.config,
+        "duplicate_detection": {
+            **run.config["duplicate_detection"],
+            "diagnostics": result.duplicate_detection.as_dict(),
+        },
+    }
     run.errors = {"messages": result.errors[:50]} if result.errors else {}
     run.status = "completed" if result.failures == 0 else "completed_with_errors"
     run.finished_at = utcnow()
@@ -302,4 +326,5 @@ def run_summary(run: IngestionRun) -> dict[str, Any]:
         "duplicates": run.duplicate_count,
         "skipped": run.skipped_count,
         "failures": run.failure_count,
+        "duplicate_detection": (run.config or {}).get("duplicate_detection"),
     }

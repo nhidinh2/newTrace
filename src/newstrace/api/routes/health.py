@@ -57,6 +57,7 @@ def health(session: Session = Depends(get_db)) -> HealthResponse:
                 "inserted": run.inserted_count,
                 "duplicates": run.duplicate_count,
                 "failures": run.failure_count,
+                "duplicate_detection": (run.config or {}).get("duplicate_detection"),
             }
             if run
             else None
