@@ -242,6 +242,25 @@ class IngestionRunRequest(BaseModel):
     index: bool = True
 
 
+class DuplicateDetectionStatsResponse(BaseModel):
+    checked_articles: int = Field(ge=0)
+    exact_matches: int = Field(ge=0)
+    near_checks: int = Field(ge=0)
+    window_scan_checks: int = Field(ge=0)
+    candidates_scored: int = Field(ge=0)
+    truncated_checks: int = Field(ge=0)
+    truncated_unmatched_checks: int = Field(ge=0)
+    truncated_unmatched_urls: list[str] = Field(default_factory=list, max_length=10)
+
+
+class DuplicateDetectionAudit(BaseModel):
+    title_threshold: float = Field(ge=0, le=1)
+    excerpt_threshold: float = Field(ge=0, le=1)
+    window_hours: int = Field(ge=0)
+    max_candidates: int = Field(ge=1)
+    diagnostics: DuplicateDetectionStatsResponse | None = None
+
+
 class IngestionRunResponse(BaseModel):
     id: int
     source: str
@@ -257,6 +276,7 @@ class IngestionRunResponse(BaseModel):
     errors: dict[str, Any] = Field(default_factory=dict)
     git_commit: str | None = None
     random_seed: int | None = None
+    duplicate_detection: DuplicateDetectionAudit | None = None
 
 
 class SummaryRequest(BaseModel):

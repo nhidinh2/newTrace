@@ -246,6 +246,7 @@ def test_query_and_hydration_budget_is_bounded_after_filtering(
     assert len(loaded) == 7
     assert len(reads) == 2
     assert "LIMIT" in reads[0][0]
+    assert reads[0][1][-2:] == (8, 0)  # Seven IDs plus one unhydrated lookahead.
     assert len(reads[1][1]) == 7
 
 

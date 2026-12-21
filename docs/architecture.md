@@ -217,6 +217,35 @@ smallest article ID. Exact canonical URL, text-hash and title-hash checks retain
 their existing precedence and are not window- or cap-limited. Existing copy
 labels are not recomputed, and these heuristics do not verify independence.
 
+**Candidate-budget diagnostics.** The ranked ID query requests `cap + 1` IDs,
+returns only the first `cap`, and hydrates/scores at most `cap` articles. The
+lookahead is not scored; it establishes actual truncation, including when a
+match was found within the budget. It adds neither a full-pool count nor an
+extra query. SQL grouping/ranking can still examine the eligible pool. Every
+check resets diagnostics, so exact matches never inherit earlier near-check
+counts. Unkeyed default probes count as near checks with zero comparisons;
+looser thresholds retain the window-scan strategy even for unkeyed probes.
+
+`IngestionResult.duplicate_detection` aggregates completed checks: checked
+articles, exact matches, near checks, window scans, scored candidates, truncated
+checks, and truncated checks without a match. Normalization failures and failed
+detector queries are excluded. Checks followed by a storage failure remain
+counted; these are diagnostic operations, not persisted-article totals. The first
+10 unmatched truncated inputs are retained as canonical URLs in processing
+order, surfaced as review links; counters cover all checks, not just the sample.
+Merging results sums every counter and retains the first 10 links in merge order.
+The existing `IngestionRun.config` JSON records the title/excerpt thresholds,
+publication window and candidate budget, plus these diagnostics on completion;
+no migration is required. The API run responses, `/health`, CLI and Health page
+surface the audit. Old runs have no audit; running/fetch-failed runs have null
+diagnostics rather than invented zeros. An empty completed run has real zeros.
+Warnings do not change run status, duplicate labels or scoring decisions.
+
+Truncation means at least one eligible ranked candidate was omitted, not that a
+duplicate was missed. Untruncated checks still depend on current blocking keys,
+thresholds and live database membership; this is neither a recall measurement
+nor a snapshot. Replays and human-labelled pairs are needed to assess quality.
+
 Token order inside the prefix filter is a fixed hash, never corpus
 frequency, because a frequency order would change as the corpus grows and
 silently invalidate keys written earlier.

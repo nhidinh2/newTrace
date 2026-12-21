@@ -28,6 +28,7 @@ from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
 from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
+from newstrace.schemas import DuplicateDetectionAudit
 from newstrace.search import SearchFilters, SearchRequest
 from newstrace.search import search as run_search
 from newstrace.stories import (
@@ -944,6 +945,55 @@ def render_corpus_coverage(session) -> None:
     st.dataframe(frame, hide_index=True, width="stretch")
 
 
+def render_duplicate_detection(run: IngestionRun | None) -> None:
+    st.subheader("Duplicate search coverage")
+    audit_data = (run.config or {}).get("duplicate_detection") if run else None
+    if audit_data is None:
+        st.info("Duplicate search diagnostics were not recorded for the latest run.")
+        return
+    audit = DuplicateDetectionAudit.model_validate(audit_data)
+    stats = audit.diagnostics
+    if stats is None:
+        st.info("Duplicate search diagnostics are unavailable: ingestion did not finish checking.")
+        return
+    cols = st.columns(4)
+    cols[0].metric("Near-duplicate checks", stats.near_checks)
+    cols[1].metric("Candidate comparisons", stats.candidates_scored)
+    cols[2].metric("Truncated checks", stats.truncated_checks)
+    cols[3].metric("Truncated without a match", stats.truncated_unmatched_checks)
+    st.caption(
+        f"Latest run {run.id if run else ''}: {stats.checked_articles} checked reports, "
+        f"{stats.exact_matches} exact matches; scoring budget {audit.max_candidates} per report. "
+        f"Title threshold {audit.title_threshold:g}, "
+        f"excerpt threshold {audit.excerpt_threshold:g}, "
+        f"publication window ±{audit.window_hours} hours; "
+        f"{stats.window_scan_checks} checks used the wider window scan."
+    )
+    if stats.truncated_checks:
+        st.warning(
+            "Eligible reports remained outside the scoring budget. "
+            f"{stats.truncated_unmatched_checks} truncated checks found no match; review these "
+            "before treating their reports as independent coverage. A larger candidate budget "
+            "may help, at the cost of more scoring work."
+        )
+    if stats.truncated_unmatched_urls:
+        st.dataframe(
+            pd.DataFrame({"Report to review": stats.truncated_unmatched_urls}),
+            column_config={"Report to review": st.column_config.LinkColumn("Report to review")},
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "Up to 10 unmatched truncated checks, in processing order. Links identify checked "
+            "inputs, including any whose storage later failed; they are not duplicate labels."
+        )
+    st.caption(
+        "Counts describe completed checks, including checks followed by a storage failure. "
+        "Truncation does not establish a missed duplicate. An untruncated check does not "
+        "verify independent reporting or measure duplicate recall."
+    )
+
+
 def page_health() -> None:
     st.header("Health")
     settings = get_settings()
@@ -969,6 +1019,7 @@ def page_health() -> None:
         cols[3].metric("Version", __version__)
 
         render_corpus_coverage(session)
+        render_duplicate_detection(run)
 
         st.subheader("Models and configuration")
         settings_frame = pd.DataFrame(

@@ -8,17 +8,19 @@ reporting is not independent confirmation.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from sqlalchemy import false, func, or_, select
 from sqlalchemy.orm import Session
 
+from newstrace.ingestion.diagnostics import CandidateDiagnostics
 from newstrace.ingestion.normalize import NormalizedArticle
 from newstrace.models import Article, ArticleSignature
 from newstrace.utils import ensure_utc, jaccard, tokenize
 
 SIMHASH_BITS = 64
+DEFAULT_EXCERPT_THRESHOLD = 0.92
 
 
 def char_shingles(text: str, size: int = 4) -> set[str]:
@@ -260,7 +262,7 @@ class DuplicateDetector:
         session: Session,
         *,
         title_threshold: float = 0.9,
-        excerpt_threshold: float = 0.92,
+        excerpt_threshold: float = DEFAULT_EXCERPT_THRESHOLD,
         window_hours: int = 96,
         max_candidates: int = 400,
     ) -> None:
@@ -280,6 +282,7 @@ class DuplicateDetector:
         self.window_hours = window_hours
         self.max_candidates = max_candidates
         self.last_candidate_count = 0
+        self.last_diagnostics = CandidateDiagnostics()
 
     def _candidate_ids(self, article: NormalizedArticle) -> list[int]:
         """Rank eligible originals, then apply the scoring budget.
@@ -292,6 +295,10 @@ class DuplicateDetector:
         """
         keys = signature_values(article.title, article.excerpt)
         fallback = self.title_threshold < 0.9 or self.excerpt_threshold < 0.92
+        self.last_candidate_count = 0
+        self.last_diagnostics = CandidateDiagnostics(
+            strategy="window_scan" if fallback else "indexed"
+        )
         if not keys and not fallback:
             return []
         conditions = [
@@ -325,9 +332,19 @@ class DuplicateDetector:
         stmt = (
             stmt.group_by(candidate_id)
             .order_by(func.count(ArticleSignature.id).desc(), candidate_id)
-            .limit(self.max_candidates)
+            .limit(self.max_candidates + 1)
         )
-        return [int(article_id) for article_id in self.session.execute(stmt).scalars()]
+        # One extra ID distinguishes an exactly-full pool from actual truncation.
+        # Never hydrate or score that lookahead row, or count the entire pool.
+        ids = [int(article_id) for article_id in self.session.execute(stmt).scalars()]
+        selected = ids[: self.max_candidates]
+        self.last_candidate_count = len(selected)
+        self.last_diagnostics = CandidateDiagnostics(
+            strategy="window_scan" if fallback else "indexed",
+            candidates_scored=len(selected),
+            truncated=len(ids) > self.max_candidates,
+        )
+        return selected
 
     def _candidates(self, article: NormalizedArticle) -> list[Article]:
         ids = self._candidate_ids(article)
@@ -336,10 +353,17 @@ class DuplicateDetector:
             return []
         # Stable ID order also makes equal final scores choose the oldest ID.
         stmt = select(Article).where(Article.id.in_(ids)).order_by(Article.id)
-        return list(self.session.execute(stmt).scalars())
+        candidates = list(self.session.execute(stmt).scalars())
+        # Live deletion between ID selection and hydration must not inflate
+        # the number of comparisons reported by a completed check.
+        self.last_candidate_count = len(candidates)
+        self.last_diagnostics = replace(self.last_diagnostics, candidates_scored=len(candidates))
+        return candidates
 
     def check(self, article: NormalizedArticle) -> DuplicateVerdict:
         """Return a verdict for ``article`` against stored articles."""
+        self.last_candidate_count = 0
+        self.last_diagnostics = CandidateDiagnostics()
         # 1. Exact canonical URL -- same document, not a near duplicate.
         existing = self.session.execute(
             select(Article).where(Article.canonical_url == article.canonical_url)

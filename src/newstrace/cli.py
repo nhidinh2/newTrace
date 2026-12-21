@@ -97,6 +97,25 @@ def ingest(
         )
         for message in result.errors[:5]:
             console.print(f"  [yellow]{message}[/yellow]")
+        audit = (run.config or {}).get("duplicate_detection") or {}
+        if audit.get("diagnostics") is None:
+            console.print("Duplicate search diagnostics unavailable: checking did not complete.")
+            return
+        stats = result.duplicate_detection
+        console.print(
+            f"Duplicate search: near_checks={stats.near_checks} "
+            f"candidates_scored={stats.candidates_scored} "
+            f"truncated_checks={stats.truncated_checks} "
+            f"truncated_unmatched_checks={stats.truncated_unmatched_checks}"
+        )
+        if stats.truncated_checks:
+            console.print(
+                "[yellow]Candidate budget omitted eligible reports; review unmatched checks "
+                "before treating them as independent reporting. A larger budget may help, "
+                "but costs more scoring work.[/yellow]"
+            )
+        for url in stats.truncated_unmatched_urls:
+            console.print(f"  Review input: {url}", markup=False)
 
 
 @app.command()

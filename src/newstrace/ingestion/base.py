@@ -14,6 +14,8 @@ from typing import Any, Self
 
 from pydantic import BaseModel, Field, field_validator
 
+from newstrace.ingestion.diagnostics import DuplicateDetectionStats
+
 
 class RawArticle(BaseModel):
     """A single article as reported by a source adapter, before normalisation."""
@@ -56,6 +58,7 @@ class IngestionResult:
     failures: int = 0
     errors: list[str] = field(default_factory=list)
     article_ids: list[int] = field(default_factory=list)
+    duplicate_detection: DuplicateDetectionStats = field(default_factory=DuplicateDetectionStats)
 
     def merge(self, other: IngestionResult) -> IngestionResult:
         self.fetched += other.fetched
@@ -65,6 +68,7 @@ class IngestionResult:
         self.failures += other.failures
         self.errors.extend(other.errors)
         self.article_ids.extend(other.article_ids)
+        self.duplicate_detection.merge(other.duplicate_detection)
         return self
 
     def as_dict(self) -> dict[str, Any]:
@@ -75,6 +79,7 @@ class IngestionResult:
             "skipped": self.skipped,
             "failures": self.failures,
             "errors": self.errors[:50],
+            "duplicate_detection": self.duplicate_detection.as_dict(),
         }
 
 
