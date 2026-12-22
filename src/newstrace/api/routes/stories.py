@@ -13,18 +13,29 @@ from newstrace.api.serializers import (
     story_to_schema,
     timeline_entry_to_schema,
 )
+from newstrace.claims.anchors import build_evidence_audit
 from newstrace.claims.evidence import load_claims
 from newstrace.db import get_db
 from newstrace.models import StoryCluster
 from newstrace.schemas import (
     ClaimsResponse,
     StoryDetailResponse,
+    StoryEvidenceAuditResponse,
     StorySummaryResponse,
     TimelineResponse,
 )
 from newstrace.stories import build_timeline, list_stories, load_story
 
 router = APIRouter(tags=["stories"])
+
+
+@router.get("/stories/{story_id}/evidence-audit", response_model=StoryEvidenceAuditResponse)
+def get_evidence_audit(
+    story_id: int, session: Session = Depends(get_db)
+) -> StoryEvidenceAuditResponse:
+    if session.get(StoryCluster, story_id) is None:
+        raise HTTPException(status_code=404, detail=f"story {story_id} not found")
+    return build_evidence_audit(story_id, load_claims(session, story_id))
 
 
 @router.get("/stories", response_model=list[StorySummaryResponse])

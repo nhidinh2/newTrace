@@ -57,7 +57,7 @@ MAX_CLAIM_TOKENS = 60
 
 @dataclass
 class ExtractedClaim:
-    """One candidate claim with its span in the source text."""
+    """Candidate claim with a character span in ``normalize_unicode(source)``."""
 
     text: str
     normalized: str
@@ -103,7 +103,7 @@ def score_claim(
 
 
 def extract_claims(text: str, *, max_claims: int = 12) -> list[ExtractedClaim]:
-    """Extract candidate claims with character offsets into ``text``."""
+    """Extract claims with [start, end) character offsets in normalized ``text``."""
     cleaned = normalize_unicode(text)
     if not cleaned:
         return []

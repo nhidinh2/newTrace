@@ -249,6 +249,44 @@ existence checking), two for a story with no claims, and one for an unknown ID.
 This bounds database round trips; returned rows and memory still grow with the
 amount of evidence. It makes no wall-clock latency claim.
 
+### Evidence passage inspection
+
+`claims.anchors.build_evidence_audit` consumes the same eagerly loaded claim /
+evidence tuples without additional queries, re-extraction, model calls or writes.
+`GET /stories/{id}/evidence-audit` uses the same three-SELECT budget for nonempty
+stories, two for no claims, and one for unknown IDs. The Claims page reuses its
+existing claim read. Both include every stored evidence row, including missing
+articles, copies and citations whose articles have left the story; claims with
+no evidence are counted separately. The original claim labels stay unchanged.
+
+The version-1 JSON reports response creation time, counts and explicit statuses:
+`exact_match`, `prefix_match`, `text_mismatch`, `invalid_offsets`, `missing_article`,
+`empty_text`, and `empty_excerpt`. Status precedence is missing article, empty
+current text, invalid offsets, then excerpt comparison. Text is normalized once
+per cited article using the extractor's `normalize_unicode(Article.body_text)`
+coordinate system (NFKC, control removal and whitespace collapse). Offsets are
+half-open Python character positions, not byte positions or raw source offsets.
+Empty/reversed/negative/out-of-range spans are rejected before slicing. No
+substring search or automatic reanchoring hides a shifted passage.
+
+Exact matches compare the full current span with the full stored excerpt.
+`prefix_match` requires the current span to exceed 400 characters and its
+`truncate(span, 400)` result to equal the stored excerpt, matching persistence.
+It verifies only the retained prefix; the historical tail is unavailable.
+Comparison uses the whole span even when the current preview is capped at 1,200
+characters. Context before/after is capped at 120 characters each. Original
+stored excerpts and offsets are preserved; previews never replace them. All
+statuses, including prefix matches, remain inspectable and downloadable.
+
+The UI defaults to review items, resets a stale evidence selection when live
+rows disappear, and renders excerpts as plain text. Only HTTP(S) source URLs
+become inspector links. JSON export covers all rows regardless of the current
+filter. Counts and working memory still scale with story evidence and cited
+text; preview bounds do not bound total response/process size. Reads describe
+current local data without snapshot isolation, fetching upstream pages, proving
+historical authenticity or assessing truth/ownership independence. A matching
+excerpt is not a freshness check for uncited portions of an article.
+
 SQLite via SQLAlchemy 2.x, with Alembic migrations in `migrations/`.
 `IngestionRun` and `EvaluationRun` record configuration, seed, git commit,
 counts, failures and artifact paths, so any run can be traced back to the code
