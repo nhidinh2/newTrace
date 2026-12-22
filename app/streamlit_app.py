@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 
 from newstrace import __version__
 from newstrace.api.serializers import claim_to_schema
+from newstrace.claims.anchors import build_evidence_audit
 from newstrace.claims.evidence import load_claims
 from newstrace.config import get_llm_settings, get_settings, load_topics
 from newstrace.coverage import corpus_coverage
@@ -28,6 +29,7 @@ from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
 from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
+from newstrace.schemas import StoryEvidenceAuditResponse
 from newstrace.search import SearchFilters, SearchRequest
 from newstrace.search import search as run_search
 from newstrace.stories import (
@@ -393,6 +395,91 @@ def render_story_activity(bundle: StoryArticles) -> None:
         )
 
 
+ANCHOR_LABELS = {
+    "exact_match": "Exact passage matches",
+    "prefix_match": "Stored prefix matches; tail unverified",
+    "text_mismatch": "Stored excerpt differs from current passage",
+    "invalid_offsets": "Offsets outside current text",
+    "missing_article": "Source article unavailable",
+    "empty_text": "Current article text unavailable",
+    "empty_excerpt": "Stored excerpt is empty",
+}
+
+
+def render_evidence_audit(audit: StoryEvidenceAuditResponse) -> None:
+    st.markdown("### Evidence passage audit")
+    st.caption(audit.note)
+    if not audit.evidence:
+        st.info("No stored evidence to inspect.")
+        if audit.claims_without_evidence:
+            st.caption(f"{audit.claims_without_evidence} claims have no stored evidence.")
+        return
+    exact, prefix, issues = st.columns(3)
+    exact.metric("Exact matches", audit.exact_match_count)
+    prefix.metric("Prefix matches", audit.prefix_match_count)
+    issues.metric("Needs review", audit.issue_count)
+    if audit.claims_without_evidence:
+        st.caption(f"{audit.claims_without_evidence} claims have no stored evidence.")
+    if audit.issue_count:
+        st.warning("Some stored passages need review against the current local article text.")
+    with st.expander("Inspect a stored passage"):
+        only_issues = st.checkbox("Only passages needing review", value=True, key="anchor_issues")
+        rows = [
+            row
+            for row in audit.evidence
+            if not only_issues or row.status not in ("exact_match", "prefix_match")
+        ]
+        if not rows:
+            st.info("No passages need review. Clear the filter to inspect matching evidence.")
+        else:
+            by_id = {row.evidence_id: row for row in rows}
+            widget_key = f"anchor_evidence_{audit.story_id}"
+            if st.session_state.get(widget_key) not in by_id:
+                st.session_state[widget_key] = rows[0].evidence_id
+            selected = st.selectbox(
+                "Evidence passage",
+                list(by_id),
+                key=widget_key,
+                format_func=lambda eid: (
+                    f"#{eid} · {by_id[eid].source_domain or 'Unknown source'} · "
+                    f"{truncate(by_id[eid].claim_text, 80)}"
+                ),
+            )
+            row = by_id[selected]
+            st.info(ANCHOR_LABELS[row.status])
+            st.text(row.claim_text)
+            st.caption(
+                f"Article #{row.article_id} · {fmt_time(row.published_at)} · "
+                f"recorded stance: {row.stance}"
+                + (" · near-duplicate" if row.is_near_duplicate else "")
+            )
+            if row.url and row.url.lower().startswith(("https://", "http://")):
+                st.link_button("Open cited report", row.url)
+            st.caption(
+                f"Coordinates [{row.excerpt_start}, {row.excerpt_end}) · "
+                f"current text length: {row.normalized_text_length} · {audit.coordinate_system}"
+            )
+            stored, current = st.columns(2)
+            with stored:
+                st.markdown("**Stored excerpt**")
+                st.text(row.stored_excerpt or "(empty)")
+            with current:
+                st.markdown("**Current passage at stored offsets**")
+                st.text(row.current_passage if row.current_passage is not None else "Unavailable")
+                if row.current_passage_truncated:
+                    st.caption(f"Preview: first 1,200 of {row.passage_length} characters.")
+            if row.current_passage is not None:
+                st.markdown("**Surrounding current text**")
+                st.text(f"Before: {row.context_before}\nAfter: {row.context_after}")
+    st.download_button(
+        "Download evidence audit (JSON)",
+        audit.model_dump_json(indent=2),
+        file_name=f"story-{audit.story_id}-evidence-audit.json",
+        mime="application/json",
+        key=f"anchor_download_{audit.story_id}",
+    )
+
+
 def page_story_detail() -> None:
     st.header("Story")
     # Deep links are user input. Parse once, before either a database lookup or
@@ -527,6 +614,7 @@ def page_story_detail() -> None:
 
         with tab_claims:
             claims = load_claims(session, story_id)
+            render_evidence_audit(build_evidence_audit(story_id, claims))
             if not claims:
                 st.info("No claims extracted for this story.")
             for claim, evidence in claims[:30]:

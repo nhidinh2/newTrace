@@ -33,6 +33,22 @@ The Timeline tab includes daily reporting activity in UTC, with near-duplicates
 in a separate series. These are article counts, not independent-source counts.
 Undated articles are counted separately and remain in the report list below.
 
+The Claims tab includes an **Evidence passage audit**. It checks every stored
+excerpt at its recorded offsets against current local article text, separates
+exact matches from matching truncated prefixes, and flags changed text, invalid
+offsets or unavailable evidence. Open the inspector to compare stored/current
+passages and surrounding text, follow the source link, or download the complete
+JSON audit. `GET /stories/{id}/evidence-audit` returns the same data, including
+evidence beyond the Claims list's 30-claim display limit and historical citations
+to articles no longer in the story.
+
+Coordinates index the extractor's NFKC/control/whitespace-normalized
+`Article.body_text` as Python characters, not raw HTML or UTF-8 bytes. A matching
+400-character storage prefix cannot verify an omitted tail. The audit does not
+fetch live pages, establish truth or extraction-time authenticity, relocate
+passages, repair evidence, or change existing claim labels. Article edits and
+legacy coordinates can both produce review items.
+
 ## Quickstart
 
 No API key, no GPU, no network — the demo runs on committed fixtures.

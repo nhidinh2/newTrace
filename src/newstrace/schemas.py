@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -170,6 +170,64 @@ class ClaimsResponse(BaseModel):
     note: str = (
         "NewsTrace reports repetition, provenance and disagreement between sources. "
         "It does not assess whether a claim is true or whether a publisher is reliable."
+    )
+
+
+EvidenceAnchorStatus = Literal[
+    "exact_match",
+    "prefix_match",
+    "text_mismatch",
+    "invalid_offsets",
+    "missing_article",
+    "empty_text",
+    "empty_excerpt",
+]
+
+
+class EvidenceAnchorResponse(BaseModel):
+    evidence_id: int
+    claim_id: int
+    claim_text: str
+    article_id: int
+    source_domain: str | None = None
+    title: str | None = None
+    url: str | None = None
+    published_at: datetime | None = None
+    is_near_duplicate: bool | None = None
+    stance: str
+    stored_excerpt: str
+    excerpt_start: int
+    excerpt_end: int
+    status: EvidenceAnchorStatus
+    normalized_text_length: int | None = None
+    passage_length: int | None = None
+    current_passage: str | None = None
+    current_passage_truncated: bool = False
+    context_before: str = ""
+    context_after: str = ""
+
+
+class StoryEvidenceAuditResponse(BaseModel):
+    schema_version: Literal[1] = 1
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    story_id: int
+    claim_count: int
+    claims_without_evidence: int
+    evidence_count: int
+    exact_match_count: int
+    prefix_match_count: int
+    issue_count: int
+    evidence: list[EvidenceAnchorResponse] = Field(default_factory=list)
+    coordinate_system: str = (
+        "normalize_unicode(Article.body_text); Python character offsets [start, end)"
+    )
+    note: str = (
+        "Checks stored evidence against current local article text, not the live source. "
+        "An exact match verifies the passage only, not its truth, source independence or "
+        "extraction-time authenticity. A prefix match verifies only the retained 400-character "
+        "storage prefix; its omitted tail cannot be checked. Mismatches can reflect edits or "
+        "legacy coordinates. No evidence is relocated, rewritten or excluded from claim labels. "
+        "Historical citations remain included even if articles leave the story."
     )
 
 
