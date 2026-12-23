@@ -495,6 +495,24 @@ rather than filled with the system grading its own homework.
 
 See [limitations](limitations.md) for what the data itself does not cover.
 
+## Reviewing clustering boundary pairs
+
+`make labels` uses a stored full/identity embedding model's threshold rather
+than the configured backend's name: hashing vectors use the hashing threshold.
+It refuses ambiguous model/dimension selections and stale or corrupt embeddings.
+The queue uses the same signals as `OnlineClusterer` against a singleton story;
+this is a review proxy rather than a replay of actual story assignments.
+Dated originals are paired only within the configured window and compatible
+topics. Undated originals and missing selected embeddings are explicitly counted.
+
+Full-precision distances determine top-k membership before CSV rounding; article
+IDs break ties. The bounded pair heap retains at most the requested limit,
+while the corpus, vectors and cached features remain in memory and scoring can
+still be quadratic within a window. The CSV sidecar records counts, selected
+scores and scoring settings. This is functional diagnostic evidence, not a
+representative evaluation sample. Reviewed pair labels are not consumed by the
+experiment runner; see [the workflow](../data/labels/README.md).
+
 ## Auditing the story-clustering benchmark
 
 `python scripts/run_cluster_bench.py --data-dir data/cluster_bench` validates
