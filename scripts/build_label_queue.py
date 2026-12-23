@@ -1,30 +1,22 @@
-"""Sample the hardest article pairs for human labelling.
-
-Pairs are chosen *near* the clustering decision boundary, because those are the
-ones where a human judgement actually changes the outcome.  This writes a queue
-for the project owner to fill in; it never invents labels.
-"""
+"""Build a bounded, reproducible queue of article pairs for human review."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import sys
 from pathlib import Path
 
-import numpy as np
 from rich.console import Console
-from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
-from newstrace.clustering.online import combined_score, content_tokens
 from newstrace.config import REPO_ROOT, get_settings
-from newstrace.db import create_all, session_scope
-from newstrace.models import Article
-from newstrace.representations.registry import load_vectors
-from newstrace.utils import ensure_utc, jaccard, set_global_seed, truncate
+from newstrace.db import session_scope
+from newstrace.evaluation.label_queue import build_label_queue, validate_options
+from newstrace.utils import truncate
 
 console = Console()
-
 FIELDS = [
     "article_a_id",
     "article_b_id",
@@ -39,91 +31,89 @@ FIELDS = [
     "same_story",
     "reviewer",
     "notes",
+    "cosine",
+    "title_overlap",
+    "entity_overlap",
+    "gap_days",
+    "threshold",
+    "distance",
 ]
+
+
+def _csv_text(value: str) -> str:
+    # Preserve text as data when a reviewer opens the file in a spreadsheet.
+    return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build a story-pair labelling queue.")
-    parser.add_argument("--limit", type=int, default=60, help="Pairs to emit")
+    parser.add_argument("--limit", type=int, default=60, help="Maximum pairs to retain")
     parser.add_argument("--band", type=float, default=0.12, help="Half-width around the threshold")
+    parser.add_argument("--model", default=None, help="Stored full embedding model (no downloads)")
     parser.add_argument("--output", default=None)
     args = parser.parse_args(argv)
-
-    settings = get_settings()
-    set_global_seed(settings.random_seed)
-    create_all()
-    output = (
-        Path(args.output)
-        if args.output
-        else REPO_ROOT / "data" / "labels" / "story_pairs.queue.csv"
-    )
-
-    with session_scope() as session:
-        articles = {
-            a.id: a
-            for a in session.execute(
-                select(Article).where(Article.is_near_duplicate.is_(False))
-            ).scalars()
-        }
-        vectors = load_vectors(session, method="full")
-        if len(vectors) == 0:
-            console.print("[red]No embeddings found. Run `make demo` first.[/red]")
-            return 1
-
-        ids = [aid for aid in vectors.article_ids if aid in articles]
-        index = vectors.index_by_article
-        matrix = vectors.matrix
-        threshold = settings.cluster_threshold
-        low, high = threshold - args.band, threshold + args.band
-
-        rows = []
-        for i, a_id in enumerate(ids):
-            va = matrix[index[a_id]]
-            a = articles[a_id]
-            for b_id in ids[i + 1 :]:
-                b = articles[b_id]
-                cosine = float(np.dot(va, matrix[index[b_id]]))
-                score = combined_score(
-                    cosine,
-                    jaccard(content_tokens(a.title), content_tokens(b.title)),
-                    0.0,
-                    title_weight=settings.cluster_title_overlap_weight,
-                    entity_weight=settings.cluster_entity_overlap_weight,
-                )
-                if not (low <= score <= high):
-                    continue
-                ta, tb = ensure_utc(a.published_at), ensure_utc(b.published_at)
-                hours = abs((ta - tb).total_seconds()) / 3600.0 if ta and tb else -1.0
+    try:
+        validate_options(args.limit, args.band)
+    except ValueError as exc:
+        parser.error(str(exc))
+    output = Path(args.output) if args.output else REPO_ROOT / "data/labels/story_pairs.queue.csv"
+    try:
+        audit_path = output.with_suffix(output.suffix + ".audit.json")
+        with session_scope() as session:
+            queue = build_label_queue(
+                session,
+                settings=get_settings(),
+                limit=args.limit,
+                band=args.band,
+                model_name=args.model,
+            )
+            rows = []
+            for pair in queue.pairs:
+                a, b = queue.articles[pair.article_a_id], queue.articles[pair.article_b_id]
                 rows.append(
                     {
-                        "article_a_id": a_id,
-                        "article_b_id": b_id,
-                        "score": round(score, 4),
-                        "hours_apart": round(hours, 2),
-                        "domain_a": a.source_domain,
-                        "domain_b": b.source_domain,
-                        "title_a": truncate(a.title, 140),
-                        "title_b": truncate(b.title, 140),
-                        "url_a": a.url,
-                        "url_b": b.url,
+                        "article_a_id": a.id,
+                        "article_b_id": b.id,
+                        "score": round(pair.score, 6),
+                        "hours_apart": round(pair.gap_days * 24, 6),
+                        "domain_a": _csv_text(a.source_domain),
+                        "domain_b": _csv_text(b.source_domain),
+                        "title_a": _csv_text(truncate(a.title, 140)),
+                        "title_b": _csv_text(truncate(b.title, 140)),
+                        "url_a": _csv_text(a.url),
+                        "url_b": _csv_text(b.url),
                         "same_story": "",
                         "reviewer": "",
                         "notes": "",
+                        "cosine": pair.cosine,
+                        "title_overlap": pair.title_overlap,
+                        "entity_overlap": pair.entity_overlap,
+                        "gap_days": pair.gap_days,
+                        "threshold": queue.audit["threshold"],
+                        "distance": pair.distance,
                     }
                 )
-
-        rows.sort(key=lambda r: abs(float(r["score"]) - threshold))
-        rows = rows[: args.limit]
         output.parent.mkdir(parents=True, exist_ok=True)
-        with output.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=FIELDS)
+        with output.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=FIELDS)
             writer.writeheader()
             writer.writerows(rows)
-
-    console.print(f"Wrote {len(rows)} borderline pairs to {output}")
+        audit_path.write_text(json.dumps(queue.audit, indent=2) + "\n", encoding="utf-8")
+    except (ValueError, OSError, SQLAlchemyError) as exc:
+        console.print(f"Label queue failed: {exc}", markup=False)
+        return 1
+    console.print(f"Wrote {len(rows)} review pairs to {output}", markup=False)
+    console.print(f"Scoring audit: {audit_path}", markup=False)
     console.print(
-        "Fill in [bold]same_story[/bold] (1/0), [bold]reviewer[/bold] and [bold]notes[/bold], "
-        "then save as data/labels/story_pairs.csv"
+        f"Scored {queue.audit['pairs_scored']} eligible pairs; "
+        f"{queue.audit['pairs_in_band']} in band. Excluded "
+        f"{queue.audit['missing_embeddings']} originals without selected embeddings and "
+        f"{queue.audit['undated_embedded_articles']} undated embedded originals."
+    )
+    console.print(
+        "Scores use one-article story proxies, not full clustering replay. "
+        "Fill in same_story (1/0), reviewer and notes; save separately as story_pairs.csv. "
+        "Boundary samples cannot estimate corpus-wide accuracy."
     )
     return 0
 

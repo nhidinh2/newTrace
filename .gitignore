@@ -27,6 +27,11 @@ newstrace*.db*
 data/raw/*
 !data/raw/.gitkeep
 data/cache/
+# Generated review queues and private reviewer judgments (templates stay tracked).
+data/labels/story_pairs.queue.csv
+data/labels/story_pairs.queue.csv.audit.json
+data/labels/story_pairs.csv
+data/labels/retrieval_judgments.csv
 # Third-party benchmark corpora: fetched by scripts/run_beir.py and
 # scripts/run_cluster_bench.py with --download,
 # redistributed by their publishers, not by this repository.

@@ -346,6 +346,17 @@ BM25 over SQLite's FTS5 is available as `--method bm25`, and is what the
   publisher-trust weight would not be explainable or justifiable, so there
   isn't one.
 
+## Building a human-review queue
+
+`make labels` exports dated, non-copy article pairs near the stored embedding
+model's clustering threshold, using real cosine, title/entity and time signals
+against one-article story proxies. Its `.csv.audit.json` sidecar records the
+model, settings, exclusions and full-precision selected scores. Pair retention
+is bounded by `--limit`; crowded windows can still require quadratic scoring.
+No encoder is initialized and no labels are invented. These boundary samples
+cannot estimate overall accuracy or reproduce changing multi-article centroids.
+See [the review workflow](data/labels/README.md) for model selection and limits.
+
 ## Running the sweeps
 
 Four harnesses, all reproducible from a committed corpus or a public one:
