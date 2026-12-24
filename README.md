@@ -65,6 +65,22 @@ from [`configs/topics.live.yaml`](configs/topics.live.yaml): 52 publisher feeds
 across 6 topics. `make ui` reads the database per request, so a browser reload
 is enough to see the new stories.
 
+Live HTTP retries honor a publisher's `Retry-After` delay on retryable errors
+(including 429 and 503), accepting seconds or an HTTP date as described by
+[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after).
+The wait is the maximum of that delay, jittered backoff and configured host
+spacing. `NEWSTRACE_HTTP_RETRY_AFTER_MAX_WAIT_SECONDS=60` bounds each server
+cooldown wait: longer outstanding delays raise an HTTP error without retrying
+early. Set it to `0` to decline waiting for positive server delays, or increase
+it for unattended ingestion. `NEWSTRACE_HTTP_MAX_RETRIES` counts total attempts
+and must be at least one.
+
+Cooldowns survive failed/exhausted calls within the same fetcher, across paths
+and query parameters on a host. Other hosts and cached replays remain usable;
+failed refreshes preserve the last successful cached response. Cooldowns are
+in-memory and are not shared across fetchers or processes. RSS keeps its existing
+log-and-continue behavior for failed feeds; GDELT propagates the HTTP error.
+
 A database created before the blocking keys and the full-text index existed
 needs one pass to build them:
 

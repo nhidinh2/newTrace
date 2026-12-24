@@ -235,6 +235,39 @@ conditional on a platform wheel, and the interesting part -- the recall
 against exact retrieval, and how it trades against the compression arm -- is
 not in the library.
 
+## Publisher retry delays
+
+`ingestion.http.HttpFetcher` parses `Retry-After` on the existing retryable
+status set (408, 425, 429, 500, 502, 503, 504). Delay-seconds are nonnegative
+ASCII integers; HTTP dates use UTC and include the obsolete HTTP date forms.
+Missing/malformed headers fall back to jittered backoff; past dates mean zero.
+The date is converted using the local wall clock when the response arrives,
+then stored as a monotonic deadline so later wall-clock changes cannot shorten
+the cooldown. Clock skew can still affect the initial date interpretation.
+
+Before each network attempt, one wait satisfies the maximum of host spacing,
+local backoff and the remembered server deadline. Local backoff does not add to
+an already longer server wait. No sleep follows the last failed attempt, but
+its server deadline remains in effect for later calls to that host. With
+automatic redirects, both the originally requested host and the responding
+host retain the final response's cooldown; intermediate redirect hops still
+follow httpx's existing automatic behavior.
+
+If the outstanding server delay exceeds `http_retry_after_max_wait_seconds`
+(finite, nonnegative; default 60), raise `httpx.HTTPStatusError` carrying the
+original request/response. Do not clamp the delay or issue a retry early.
+The retained deadline prevents a subsequent feed/path from bypassing that
+decision; it becomes waitable after enough time passes. This is a per-wait
+ceiling, not a total request/run deadline. Policy spacing, network timeouts
+and backoff remain separate settings. Huge integer delays fail this ceiling
+instead of overflowing an integer parse or causing an unbounded sleep.
+
+The fetcher is synchronous, with per-instance host state; it does not coordinate
+parallel clients/processes or persist cooldowns across restarts. Cache hits do
+not wait or perform network requests. Only successful responses update the
+cache, so failed explicit refreshes retain replay material. RSS logs/skips failed
+feeds and continues other hosts; GDELT retains its existing error propagation.
+
 ## Persistence
 
 Claim reads use a fixed query budget. `claims.evidence.load_claims` reads the

@@ -72,9 +72,11 @@ class Settings(BaseSettings):
 
     http_user_agent: str = "NewsTraceResearch/0.1"
     http_timeout_seconds: float = 20.0
-    http_max_retries: int = 4
+    http_max_retries: int = Field(default=4, ge=1)
     http_backoff_base_seconds: float = 0.5
     http_min_interval_seconds: float = 1.0
+    # Abort rather than retry early when a server requests a longer cooldown.
+    http_retry_after_max_wait_seconds: float = Field(default=60.0, ge=0, allow_inf_nan=False)
 
     cache_dir: Path = Path("data/raw/cache")
     artifacts_dir: Path = Path("artifacts")
