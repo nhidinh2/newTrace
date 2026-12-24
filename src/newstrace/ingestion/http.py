@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 import random
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +19,32 @@ import httpx
 
 from newstrace.config import Settings, SourcePolicy, get_settings, load_source_policy
 from newstrace.logging import get_logger
-from newstrace.utils import sha256_obj
+from newstrace.utils import sha256_obj, utcnow
 
 logger = get_logger(__name__)
 
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
+
+
+def retry_after_seconds(value: str | None, *, now: datetime) -> float | None:
+    """Parse delay-seconds or HTTP-date (RFC 9110 section 10.2.3).
+
+    Invalid values use normal backoff; past dates mean zero. Huge integer
+    delays remain infinity so the wait ceiling rejects them instead of retrying
+    early. HTTP's obsolete asctime date form has an implicit UTC timezone.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if value and value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        stamp = parsedate_to_datetime(value)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=UTC)
+        return max(0.0, (stamp - now).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 class RateLimiter:
@@ -32,29 +56,35 @@ class RateLimiter:
     than from the global default.
     """
 
-    def __init__(self, min_interval: float = 1.0, per_host: dict[str, float] | None = None) -> None:
+    def __init__(
+        self,
+        min_interval: float = 1.0,
+        per_host: dict[str, float] | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.min_interval = max(0.0, min_interval)
         self.per_host = {
             str(host).lower(): max(0.0, float(interval))
             for host, interval in (per_host or {}).items()
         }
         self._last: dict[str, float] = {}
+        self._clock = clock
 
     def interval_for(self, host: str) -> float:
         """Minimum seconds between requests to ``host``."""
         return self.per_host.get(host.lower(), self.min_interval)
 
-    def wait(self, host: str, *, sleep: Any = time.sleep) -> None:
+    def wait(self, host: str, *, sleep: Any = time.sleep, not_before: float = 0.0) -> None:
+        host = host.lower()
         interval = self.interval_for(host)
-        if interval <= 0:
-            return
-        now = time.monotonic()
+        now = self._clock()
         previous = self._last.get(host)
         if previous is not None:
-            delta = interval - (now - previous)
-            if delta > 0:
-                sleep(delta)
-        self._last[host] = time.monotonic()
+            not_before = max(not_before, previous + interval)
+        if not_before > now:
+            sleep(not_before - now)
+        self._last[host] = self._clock()
 
 
 class ResponseCache:
@@ -100,6 +130,8 @@ class HttpFetcher:
         sleep: Any = time.sleep,
         rng: random.Random | None = None,
         policy: SourcePolicy | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        now: Callable[[], datetime] = utcnow,
     ) -> None:
         self.settings = settings or get_settings()
         self._owns_client = client is None
@@ -120,9 +152,14 @@ class HttpFetcher:
                 str(host): float(interval)
                 for host, interval in (limits.get("per_domain") or {}).items()
             },
+            clock=clock,
         )
         self._sleep = sleep
         self._rng = rng or random.Random(self.settings.random_seed)
+        self._clock = clock
+        self._now = now
+        # Per fetcher/host, retained even when the final attempt is exhausted.
+        self._cooldowns: dict[str, tuple[float, httpx.HTTPStatusError]] = {}
 
     def close(self) -> None:
         if self._owns_client:
@@ -137,6 +174,38 @@ class HttpFetcher:
     def _backoff(self, attempt: int) -> float:
         base = self.settings.http_backoff_base_seconds * (2**attempt)
         return base + self._rng.uniform(0, base * 0.5)
+
+    def _wait(self, host: str, backoff_until: float) -> None:
+        cooldown = self._cooldowns.get(host)
+        if cooldown is not None:
+            deadline, error = cooldown
+            remaining = deadline - self._clock()
+            if remaining > self.settings.http_retry_after_max_wait_seconds:
+                raise httpx.HTTPStatusError(
+                    f"Retry-After cooldown for {host} ({remaining:g}s remaining) exceeds "
+                    f"http_retry_after_max_wait_seconds="
+                    f"{self.settings.http_retry_after_max_wait_seconds:g}; no request sent",
+                    request=error.request,
+                    response=error.response,
+                ) from error
+            if remaining > 0:
+                backoff_until = max(backoff_until, deadline)
+            else:
+                del self._cooldowns[host]
+        # One wait for the maximum of policy spacing, backoff and server delay.
+        self.limiter.wait(host, sleep=self._sleep, not_before=backoff_until)
+
+    def _remember_cooldown(self, host: str, error: httpx.HTTPStatusError) -> None:
+        delay = retry_after_seconds(error.response.headers.get("Retry-After"), now=self._now())
+        if delay is None or delay <= 0:
+            return
+        deadline = self._clock() + delay
+        # httpx may have followed redirects; retain the final host's cooldown
+        # as well as the original URL's route to it.
+        for key in {host, error.response.url.host or host}:
+            prior = self._cooldowns.get(key)
+            if prior is None or deadline > prior[0]:
+                self._cooldowns[key] = (deadline, error)
 
     def get_text(
         self,
@@ -155,8 +224,9 @@ class HttpFetcher:
 
         host = httpx.URL(url).host or "unknown"
         last_error: Exception | None = None
+        backoff_until = 0.0
         for attempt in range(self.settings.http_max_retries):
-            self.limiter.wait(host, sleep=self._sleep)
+            self._wait(host, backoff_until)
             try:
                 # params are encoded by httpx -- never string-concatenated.
                 response = self.client.get(url, params=params)
@@ -170,6 +240,7 @@ class HttpFetcher:
                         request=response.request,
                         response=response,
                     )
+                    self._remember_cooldown(host, last_error)
                     logger.warning(
                         "Retryable status %s for %s (attempt %s)",
                         response.status_code,
@@ -192,7 +263,7 @@ class HttpFetcher:
                         )
                     return text
             if attempt < self.settings.http_max_retries - 1:
-                self._sleep(self._backoff(attempt))
+                backoff_until = self._clock() + self._backoff(attempt)
         assert last_error is not None
         raise last_error
 
