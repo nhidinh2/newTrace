@@ -10,6 +10,7 @@ from newstrace import __version__
 from newstrace.config import get_llm_settings, get_settings
 from newstrace.coverage import corpus_coverage
 from newstrace.db import get_db
+from newstrace.ingestion.feed_audit import saved_rss_feed_audit
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, StoryCluster
 from newstrace.representations.embedder import detect_device, get_embedder
@@ -57,6 +58,9 @@ def health(session: Session = Depends(get_db)) -> HealthResponse:
                 "inserted": run.inserted_count,
                 "duplicates": run.duplicate_count,
                 "failures": run.failure_count,
+                "rss_feed_audit": (
+                    audit.model_dump() if (audit := saved_rss_feed_audit(run.config)) else None
+                ),
             }
             if run
             else None
