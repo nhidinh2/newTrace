@@ -278,3 +278,52 @@ the stored article population and groups domains. The two reads are live views
 under the caller's database isolation; concurrent ingestion can move pages or
 make totals and rows momentarily differ. No background cache, external request,
 model initialization or database migration is required by the audit service.
+
+### RSS feed attempt audit
+
+`RssAdapter` records each configured feed attempt in processing order across
+topics. `run_ingestion` saves schema-version-1 `rss_feed_audit` in the existing
+run config JSON, with configured/attempted/successful/warning/failed feed counts,
+returned article count, completion state and every outcome. Counts refer to
+attempts, so a feed configured for two topics contributes twice even if the
+second response comes from cache. Article normalization, deduplication and
+indexing still determine the separate article counters.
+
+| Outcome | Meaning | Effect on run |
+| --- | --- | --- |
+| `parsed` | Recognized feed with usable entries and no parser warning | Successful feed |
+| `empty` | Recognized feed with no entries and no parser warning | Successful feed |
+| `parse_warning` | Recovered parser warning or entries missing a link/ID | Keep usable articles; `completed_with_errors` |
+| `fetch_failed` | HTTP or other fetch error | Count one feed failure; continue |
+| `parse_failed` | Unrecognized response, unrecoverable malformed feed or parsing exception | Count one feed failure; continue |
+
+All attempted feeds failing marks the run `failed`; mixed failures mark it
+`completed_with_errors`. Failure counters add failed feeds to article persistence
+failures; parser warnings do not increment that counter. Zero configured feeds
+produces `not_configured` coverage and `completed_with_errors`, with no invented
+failure count. A valid empty feed produces measured zero articles and complete
+attempt coverage. Unexpected collection failures retain an `incomplete` audit
+and the existing failed-run behavior. No audit is inferred for historical runs,
+other adapters or caller-provided `raw_articles`.
+
+Each row identifies a topic and its one-based feed position at run time, the
+outcome, returned/skipped-entry counts, a fixed issue category and an HTTP status
+when available. Audit JSON, RSS failure logs and generated feed-error messages
+omit feed URLs, bodies and exception text, since these can contain credentials.
+Use the private topic configuration from that run to resolve positions; current
+configuration may have changed. Existing response caches and successful article
+provenance retain their prior behavior; this is not a general storage scrubber.
+
+Run API responses have a typed nullable `rss_feed_audit`; `/health` includes it
+under `last_ingestion_run` without changing service liveness. CLI output reports
+coverage and counts while preserving existing exit-code behavior. The Health
+page lets users select RSS runs from the ten most recent ingestion runs, inspect
+every outcome and download the complete saved audit. Historical/unsupported
+audits are unavailable rather than measured zeros. The audit is fixed at
+ingestion time; inspecting it makes no publisher requests or application writes.
+
+This measures configured parsing/fetch coverage, not independent reporting,
+source ownership, upstream freshness or ingestion recall. Cached bodies can
+produce successful attempts; use `--refresh` for live fetching. Outcomes and
+articles remain in memory during collection, and saved audit size grows with
+configured feed attempts. No database migration or new dependency is needed.

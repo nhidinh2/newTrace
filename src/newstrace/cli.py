@@ -12,6 +12,7 @@ from rich.table import Table
 from newstrace import __version__
 from newstrace.config import get_settings, load_topics
 from newstrace.db import create_all, session_scope
+from newstrace.ingestion.feed_audit import saved_rss_feed_audit
 from newstrace.ingestion.pipeline import IngestOptions, run_ingestion
 from newstrace.logging import configure_logging
 from newstrace.search import SearchFilters, SearchRequest
@@ -95,6 +96,14 @@ def ingest(
             f"fetched={result.fetched} inserted={result.inserted} "
             f"duplicates={result.duplicates} skipped={result.skipped} failures={result.failures}"
         )
+        if audit := saved_rss_feed_audit(run.config):
+            console.print(
+                f"RSS coverage={audit.coverage_status}: "
+                f"attempted={audit.attempted_feed_count}/{audit.configured_feed_count} "
+                f"successful={audit.successful_feed_count} warnings={audit.warning_feed_count} "
+                f"failed={audit.failed_feed_count} "
+                "(configured feed attempts, not source independence)"
+            )
         for message in result.errors[:5]:
             console.print(f"  [yellow]{message}[/yellow]")
 

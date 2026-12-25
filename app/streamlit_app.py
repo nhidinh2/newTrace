@@ -24,6 +24,7 @@ from newstrace.coverage import corpus_coverage
 from newstrace.db import create_all, session_scope
 from newstrace.evaluation.tradeoffs import TRADEOFF_NOTE, analyze_tradeoffs
 from newstrace.ingestion.deduplicate import strip_site_suffix
+from newstrace.ingestion.feed_audit import saved_rss_feed_audit
 from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
 from newstrace.representations.embedder import detect_device, get_embedder
@@ -944,6 +945,67 @@ def render_corpus_coverage(session) -> None:
     st.dataframe(frame, hide_index=True, width="stretch")
 
 
+def render_rss_feed_coverage(runs: list[IngestionRun]) -> None:
+    st.subheader("RSS feed coverage")
+    rss_runs = {row.id: row for row in runs if row.source == "rss"}
+    if not rss_runs:
+        st.info("No RSS runs in the ten most recent ingestion runs.")
+        return
+    if st.session_state.get("rss_coverage_run") not in rss_runs:
+        st.session_state["rss_coverage_run"] = next(iter(rss_runs))
+    selected = st.selectbox(
+        "RSS run",
+        list(rss_runs),
+        key="rss_coverage_run",
+        format_func=lambda run_id: f"Run {run_id} — {fmt_time(rss_runs[run_id].started_at)}",
+    )
+    audit = saved_rss_feed_audit(rss_runs[selected].config)
+    if audit is None:
+        st.info("Feed coverage unavailable for this run; no saved RSS attempt audit.")
+        return
+    summary = (
+        f"RSS coverage: {audit.coverage_status}. "
+        f"Attempted {audit.attempted_feed_count}/{audit.configured_feed_count} feeds; "
+        f"{audit.successful_feed_count} successful, {audit.warning_feed_count} with warnings, "
+        f"{audit.failed_feed_count} failed."
+    )
+    if audit.coverage_status == "complete":
+        st.success(summary)
+    else:
+        st.warning(summary)
+    st.caption(
+        "Counts describe configured feed attempts, including cached responses, not source "
+        "independence or complete news coverage. Empty feeds can succeed; recovered parser "
+        "warnings may return usable articles. Feed numbers refer to topic feed order "
+        "at run time; private URLs and exception text are omitted."
+    )
+    if audit.outcomes:
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Topic": row.topic or "(none)",
+                        "Feed #": row.feed_number,
+                        "Outcome": row.status,
+                        "Articles returned": row.article_count,
+                        "Entries skipped": row.skipped_entry_count,
+                        "Issue": row.issue or "",
+                        "HTTP status": str(row.http_status or ""),
+                    }
+                    for row in audit.outcomes
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+    st.download_button(
+        "Download RSS feed audit",
+        audit.model_dump_json(indent=2),
+        file_name=f"rss-feed-audit-{selected}.json",
+        mime="application/json",
+    )
+
+
 def page_health() -> None:
     st.header("Health")
     settings = get_settings()
@@ -999,9 +1061,11 @@ def page_health() -> None:
         )
 
         st.subheader("Recent ingestion runs")
-        runs = session.execute(
-            select(IngestionRun).order_by(IngestionRun.started_at.desc()).limit(10)
-        ).scalars()
+        runs = (
+            session.execute(select(IngestionRun).order_by(IngestionRun.started_at.desc()).limit(10))
+            .scalars()
+            .all()
+        )
         st.dataframe(
             pd.DataFrame(
                 [
@@ -1023,6 +1087,8 @@ def page_health() -> None:
         )
         if run and run.errors:
             st.warning(f"Last run errors: {run.errors}")
+
+        render_rss_feed_coverage(list(runs))
 
         st.subheader("Recent evaluation runs")
         evals = session.execute(

@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from newstrace.ingestion.feed_audit import RssFeedAudit
 from newstrace.summarization.base import Evidence, StorySummary, SummaryStatement
 
 # What a search may ask for, and what the dimensionality sweep can fit. BM25
@@ -257,6 +258,7 @@ class IngestionRunResponse(BaseModel):
     errors: dict[str, Any] = Field(default_factory=dict)
     git_commit: str | None = None
     random_seed: int | None = None
+    rss_feed_audit: RssFeedAudit | None = None
 
 
 class SummaryRequest(BaseModel):

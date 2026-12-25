@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from newstrace.claims.compare import ClaimGroup
+from newstrace.ingestion.feed_audit import saved_rss_feed_audit
 from newstrace.models import Article, Claim, ClaimEvidence, IngestionRun, StoryCluster
 from newstrace.schemas import (
     ArticleResponse,
@@ -161,6 +162,7 @@ def run_to_schema(run: IngestionRun) -> IngestionRunResponse:
         errors=run.errors or {},
         git_commit=run.git_commit,
         random_seed=run.random_seed,
+        rss_feed_audit=saved_rss_feed_audit(run.config),
     )
 
 

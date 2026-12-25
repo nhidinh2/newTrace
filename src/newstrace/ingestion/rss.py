@@ -10,8 +10,10 @@ from collections.abc import Iterable
 from typing import Any
 
 import feedparser
+import httpx
 
 from newstrace.ingestion.base import RawArticle, SourceAdapter
+from newstrace.ingestion.feed_audit import FeedOutcome
 from newstrace.ingestion.http import HttpFetcher
 from newstrace.ingestion.normalize import extract_domain
 from newstrace.logging import get_logger
@@ -38,6 +40,10 @@ def _strip_html(text: str) -> str:
 def parse_feed(text: str, *, topic: str | None = None, feed_url: str = "") -> list[RawArticle]:
     """Parse feed XML into raw articles.  Malformed feeds yield an empty list."""
     parsed = feedparser.parse(text)
+    return _parsed_articles(parsed, topic=topic, feed_url=feed_url)
+
+
+def _parsed_articles(parsed: Any, *, topic: str | None, feed_url: str) -> list[RawArticle]:
     entries = getattr(parsed, "entries", []) or []
     feed_title = _entry_text(getattr(parsed, "feed", {}) or {}, "title")
 
@@ -79,6 +85,8 @@ class RssAdapter(SourceAdapter):
     def __init__(self, fetcher: HttpFetcher | None = None) -> None:
         self._fetcher = fetcher
         self._owns_fetcher = fetcher is None
+        # Accumulate attempts across topics on this adapter; never store URLs here.
+        self.outcomes: list[FeedOutcome] = []
 
     @property
     def fetcher(self) -> HttpFetcher:
@@ -95,13 +103,57 @@ class RssAdapter(SourceAdapter):
         **_: Any,
     ) -> Iterable[RawArticle]:
         articles: list[RawArticle] = []
-        for feed_url in feeds:
+        for feed_number, feed_url in enumerate(feeds, start=1):
             try:
                 text = self.fetcher.get_text(feed_url, refresh=refresh)
             except Exception as exc:
-                logger.warning("Failed to fetch feed %s: %s", feed_url, exc)
+                outcome = FeedOutcome(
+                    topic=topic,
+                    feed_number=feed_number,
+                    status="fetch_failed",
+                    issue="http_error" if isinstance(exc, httpx.HTTPStatusError) else "fetch_error",
+                    http_status=exc.response.status_code
+                    if isinstance(exc, httpx.HTTPStatusError)
+                    else None,
+                )
+                self.outcomes.append(outcome)
+                logger.warning("RSS topic=%r feed #%s: fetch_failed", topic, feed_number)
                 continue
-            articles.extend(parse_feed(text, topic=topic, feed_url=feed_url))
+            try:
+                parsed = feedparser.parse(text)
+                batch = _parsed_articles(parsed, topic=topic, feed_url=feed_url)
+            except Exception:
+                self.outcomes.append(
+                    FeedOutcome(
+                        topic=topic,
+                        feed_number=feed_number,
+                        status="parse_failed",
+                        issue="parse_error",
+                    )
+                )
+                logger.warning("RSS topic=%r feed #%s: parse_failed", topic, feed_number)
+                continue
+            skipped = len(parsed.get("entries", [])) - len(batch)
+            if (not parsed.get("version") or parsed.get("bozo")) and not batch:
+                status, issue = "parse_failed", "invalid_feed"
+            elif not parsed.get("version") or parsed.get("bozo"):
+                status, issue = "parse_warning", "parser_warning"
+            elif skipped:
+                status, issue = "parse_warning", "unusable_entries"
+            else:
+                status, issue = ("parsed" if batch else "empty"), None
+            outcome = FeedOutcome(
+                topic=topic,
+                feed_number=feed_number,
+                status=status,  # type: ignore[arg-type]
+                article_count=len(batch),
+                issue=issue,  # type: ignore[arg-type]
+                skipped_entry_count=skipped,
+            )
+            self.outcomes.append(outcome)
+            if issue:
+                logger.warning("RSS topic=%r feed #%s: %s", topic, feed_number, status)
+            articles.extend(batch)
         return articles
 
     def close(self) -> None:

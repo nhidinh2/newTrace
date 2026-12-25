@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from newstrace.config import Settings, get_settings, load_source_policy, load_topics
 from newstrace.ingestion.base import IngestionResult, RawArticle
 from newstrace.ingestion.deduplicate import DuplicateDetector, index_article
+from newstrace.ingestion.feed_audit import RssFeedAudit, saved_rss_feed_audit
 from newstrace.ingestion.normalize import NormalizedArticle, normalize_article
 from newstrace.logging import get_logger
 from newstrace.models import Article, EmbeddingRecord, IngestionRun
@@ -63,7 +64,9 @@ def _open_run(session: Session, options: IngestOptions, settings: Settings) -> I
     return run
 
 
-def collect_raw_articles(options: IngestOptions, settings: Settings) -> list[RawArticle]:
+def collect_raw_articles(
+    options: IngestOptions, settings: Settings, *, rss_audit: RssFeedAudit | None = None
+) -> list[RawArticle]:
     """Fetch raw articles from the configured source adapter."""
     topics = load_topics()
     selected = (
@@ -96,13 +99,21 @@ def collect_raw_articles(options: IngestOptions, settings: Settings) -> list[Raw
         from newstrace.ingestion.rss import RssAdapter
 
         articles: list[RawArticle] = []
+        if rss_audit is not None:
+            rss_audit.configured_feed_count = sum(len(topic.feeds) for topic in selected.values())
         with RssAdapter() as adapter:
-            for key, topic in selected.items():
-                if not topic.feeds:
-                    continue
-                articles.extend(
-                    adapter.fetch(feeds=topic.feeds, topic=key, refresh=options.refresh)
-                )
+            try:
+                for key, topic in selected.items():
+                    if not topic.feeds:
+                        continue
+                    articles.extend(
+                        adapter.fetch(feeds=topic.feeds, topic=key, refresh=options.refresh)
+                    )
+            finally:
+                if rss_audit is not None:
+                    rss_audit.outcomes = list(adapter.outcomes)
+        if rss_audit is not None:
+            rss_audit.collection_complete = True
         return articles
 
     raise ValueError(f"Unknown ingestion source: {options.source!r}")
@@ -235,11 +246,12 @@ def run_ingestion(
     run = _open_run(session, options, settings)
     session.commit()
 
+    rss_audit = RssFeedAudit() if options.source == "rss" and raw_articles is None else None
     try:
         fetched = (
             list(raw_articles)
             if raw_articles is not None
-            else collect_raw_articles(options, settings)
+            else collect_raw_articles(options, settings, rss_audit=rss_audit)
         )
     except Exception as exc:
         logger.error("Ingestion fetch failed: %s", exc)
@@ -247,10 +259,16 @@ def run_ingestion(
         run.finished_at = utcnow()
         run.failure_count = 1
         run.errors = {"fetch": f"{exc.__class__.__name__}: {exc}"}
+        if rss_audit is not None:
+            run.config = {**run.config, "rss_feed_audit": rss_audit.model_dump()}
         session.commit()
         return run, IngestionResult(failures=1, errors=[str(exc)])
 
     result = persist_articles(session, fetched, run=run, settings=settings)
+    if rss_audit is not None:
+        run.config = {**run.config, "rss_feed_audit": rss_audit.model_dump()}
+        result.failures += rss_audit.failed_feed_count
+        result.errors.extend(rss_audit.messages())
 
     run.fetched_count = result.fetched
     run.inserted_count = result.inserted
@@ -259,6 +277,11 @@ def run_ingestion(
     run.failure_count = result.failures
     run.errors = {"messages": result.errors[:50]} if result.errors else {}
     run.status = "completed" if result.failures == 0 else "completed_with_errors"
+    if rss_audit is not None:
+        if rss_audit.coverage_status == "failed":
+            run.status = "failed"
+        elif rss_audit.coverage_status != "complete":
+            run.status = "completed_with_errors"
     run.finished_at = utcnow()
     session.commit()
 
@@ -302,4 +325,7 @@ def run_summary(run: IngestionRun) -> dict[str, Any]:
         "duplicates": run.duplicate_count,
         "skipped": run.skipped_count,
         "failures": run.failure_count,
+        "rss_feed_audit": (
+            audit.model_dump() if (audit := saved_rss_feed_audit(run.config)) else None
+        ),
     }

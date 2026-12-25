@@ -65,6 +65,19 @@ from [`configs/topics.live.yaml`](configs/topics.live.yaml): 52 publisher feeds
 across 6 topics. `make ui` reads the database per request, so a browser reload
 is enough to see the new stories.
 
+**Health → RSS feed coverage** shows saved outcomes for recent RSS runs and
+offers a JSON audit download. A failed feed no longer looks like successful
+empty coverage: all feeds failing marks the run `failed`; mixed failures or
+recoverable parser warnings mark it `completed_with_errors`. Usable reports
+from other feeds and malformed-but-recoverable feeds are still ingested.
+Valid empty feeds count as successful; no configured feeds is flagged separately.
+The CLI and `/ingestion/runs` (list/detail/create) expose the same audit, also
+included in `/health` for the latest ingestion run. Historical and caller-supplied
+raw runs have no measured feed audit. These are configured feed attempts,
+including cached responses, rather than independent sources or complete news
+coverage. Diagnostics use topic/feed order and omit private feed URLs and
+exception text. See the [audit contract](docs/architecture.md#rss-feed-attempt-audit).
+
 A database created before the blocking keys and the full-text index existed
 needs one pass to build them:
 
