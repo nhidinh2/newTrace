@@ -24,7 +24,11 @@ from sqlalchemy.orm import Session
 
 from newstrace.config import Settings, get_settings
 from newstrace.evaluation.clustering import evaluate_clustering
-from newstrace.evaluation.labels import load_retrieval_judgments, load_story_labels
+from newstrace.evaluation.labels import (
+    load_retrieval_judgments,
+    load_story_labels,
+    read_retrieval_judgments,
+)
 from newstrace.evaluation.retrieval import (
     ChronologicalSplit,
     bootstrap_intervals,
@@ -174,15 +178,21 @@ def silver_judgments(
     session: Session,
     queries: list[tuple[str, int]],
     story_labels: dict[int, int],
+    *,
+    human: dict[str, dict[int, float]] | None = None,
 ) -> tuple[dict[str, set[int]], str]:
     """Relevance judgments for the query set.
 
     Prefers reviewer judgments, then synthetic fixture labels, then the system's
     own full-dimensional clustering (a *silver* proxy, reported as such).
     """
-    human = load_retrieval_judgments()
+    if human is None:
+        human = load_retrieval_judgments()
     if human:
-        return ({q: set(v) for q, v in human.items()}, "human_reviewed")
+        return (
+            {q: {aid for aid, grade in v.items() if grade > 0} for q, v in human.items()},
+            "human_reviewed",
+        )
 
     if story_labels:
         by_label: dict[int, set[int]] = {}
@@ -374,6 +384,15 @@ def _execute(
 ) -> dict[str, Any]:
     articles = list(session.execute(select(Article).order_by(Article.id)).scalars())
     corpus_size = len(articles)
+    human, judgment_audit = read_retrieval_judgments()
+    if judgment_audit is not None:
+        known_ids = {a.id for a in articles}
+        missing = {aid for rows in human.values() for aid in rows if aid not in known_ids}
+        if missing:
+            raise ValueError(
+                f"retrieval judgments reference {len(missing)} missing article IDs; "
+                "use judgments from this database"
+            )
     window_cutoff: datetime | None = None
     if config.since_days:
         # A live index serves a recent window. Archive feeds can stretch a corpus
@@ -429,8 +448,8 @@ def _execute(
     queries = build_queries(test_articles, limit=config.max_queries)
     if not queries:
         queries = build_queries(articles, limit=config.max_queries)
-    judgments, judgment_source = silver_judgments(session, queries, story_labels)
-    queries = [(q, aid) for q, aid in queries if q in judgments]
+    judgments, judgment_source = silver_judgments(session, queries, story_labels, human=human)
+    generated_queries = len(queries)
     # Queries are built from article keywords, so two near-identical articles can
     # produce the same text. Every downstream stage keys rankings by that text,
     # which silently collapses the duplicates -- while the reported query count
@@ -439,6 +458,31 @@ def _execute(
     for query, article_id in queries:
         collapsed[query] = article_id
     queries = list(collapsed.items())
+    if judgment_audit is not None:
+        source_positives = sum(aid in judgments.get(q, set()) for q, aid in queries)
+        # The source article cannot be retrieved; never count it as a relevant miss.
+        judgments = {q: judgments.get(q, set()) - {aid} for q, aid in queries}
+        queries = [(q, aid) for q, aid in queries if judgments[q]]
+        if not queries:
+            raise ValueError(
+                "reviewer judgments leave no generated queries with positive other-article "
+                "judgments; no label fallback allowed"
+            )
+        selected = {q for q, _ in queries}
+        pool = set(eval_ids)
+        judgment_audit.update(
+            {
+                "generated_queries": generated_queries,
+                "unique_generated_queries": len(collapsed),
+                "evaluated_queries": len(queries),
+                "unevaluated_reviewer_queries": len(set(human) - selected),
+                "removed_source_positives": source_positives,
+                "evaluated_positive_pairs": sum(len(judgments[q]) for q in selected),
+                "positive_pairs_outside_pool": sum(len(judgments[q] - pool) for q in selected),
+            }
+        )
+    else:
+        queries = [(q, aid) for q, aid in queries if q in judgments]
     query_texts = [q for q, _ in queries]
     exclude_by_query = dict(queries)
     # The same raw query vectors feed every projection and PageRank seed search.
@@ -640,6 +684,7 @@ def _execute(
     metrics: dict[str, Any] = {
         "split": split.as_dict(),
         "judgment_source": judgment_source,
+        "judgment_input_audit": judgment_audit,
         "query_count": len(query_texts),
         "article_count": len(articles),
         "corpus_size": corpus_size,

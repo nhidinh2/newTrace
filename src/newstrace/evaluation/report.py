@@ -144,6 +144,22 @@ def write_report(outdir: Path, metrics: dict[str, Any]) -> Path:
     rows = metrics.get("results", [])
     split = metrics.get("split", {})
     judgment_source = metrics.get("judgment_source", "unknown")
+    audit = metrics.get("judgment_input_audit")
+    judgment_note = "Reviewer input audit: unavailable (historical or non-reviewer run)."
+    if isinstance(audit, dict):
+        judgment_note = (
+            f"Reviewer input SHA-256: `{audit.get('sha256')}`. "
+            f"Validated {audit.get('rows')} rows ({audit.get('positive_rows')} positive, "
+            f"{audit.get('zero_relevance_rows')} zero). "
+            f"Evaluated {audit.get('evaluated_queries')} unique generated queries; "
+            f"{audit.get('unevaluated_reviewer_queries')} reviewer queries were not evaluated. "
+            f"Removed {audit.get('removed_source_positives')} source-article positives. "
+            f"{audit.get('positive_pairs_outside_pool')} evaluated positive pairs are outside "
+            "the retrieval pool and remain in recall denominators. Grades are binarized "
+            "(relevance > 0), including for nDCG. Unjudged reports receive zero gain. "
+            "Local IDs and a file fingerprint do not verify reviewer authenticity, "
+            "article identity across databases, or corpus-wide representativeness."
+        )
 
     quality_table = _table(
         rows,
@@ -293,6 +309,8 @@ measurement produced by `scripts/run_experiments.py`; nothing is estimated.
 - Fit cutoff: `{split.get("fit_cutoff")}` — projectors saw **no** test-period article
 {coverage_note}- Queries: **{metrics.get("query_count", 0)}**
 - Relevance judgments: `{judgment_source}`
+
+{judgment_note}
 
 ## Observed results
 
