@@ -445,3 +445,11 @@ A story assignment does not establish clustering accuracy. “Not flagged as
 copies” does not establish independent reporting, and distinct domains may
 share ownership or original material. Source keys are lowercased and trimmed
 of surrounding spaces for this view only; blank keys form an unknown group.
+
+
+Reviewer CSV inputs to the local retrieval sweep now fail clearly on malformed,
+duplicate, nonfinite or missing-article judgments instead of silently skipping
+rows or falling back to other labels. Reports record a fingerprint and the
+selected judgment population, including unretrievable positives. See
+[reviewer input validation](docs/evaluation.md#reviewer-retrieval-input-validation)
+for the binary relevance policy and sampling limits.

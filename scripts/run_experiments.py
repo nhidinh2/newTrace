@@ -59,6 +59,15 @@ def main(argv: list[str] | None = None) -> int:
         if run.status != "completed":
             console.print(f"[red]{run.errors}[/red]")
             return 1
+        audit = (run.metrics or {}).get("judgment_input_audit")
+        if isinstance(audit, dict):
+            console.print(
+                f"Reviewer judgments: {audit['evaluated_queries']} evaluated queries; "
+                f"{audit['unevaluated_reviewer_queries']} reviewer queries not evaluated; "
+                f"{audit['positive_pairs_outside_pool']} positive pairs outside retrieval pool. "
+                "Grades are binary; see report for input fingerprint and limits.",
+                markup=False,
+            )
         results = (run.metrics or {}).get("results", [])
         for row in results:
             console.print(
