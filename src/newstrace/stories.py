@@ -11,9 +11,15 @@ from datetime import UTC, date, datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from newstrace.clustering.labeling import keyword_summary, split_sentences
+from newstrace.clustering.labeling import keyword_summary
 from newstrace.models import Article, ClusterMembership, StoryCluster
-from newstrace.utils import ensure_utc, jaccard, token_set, truncate
+from newstrace.timeline_evidence import (
+    NOVELTY_THRESHOLD,
+    TimelineComparisonPool,
+    TimelineSentenceAssessment,
+    assess_report_sentences,
+)
+from newstrace.utils import ensure_utc, jaccard, token_set
 
 UNKNOWN_PUBLICATION_TIME = datetime.max.replace(tzinfo=UTC)
 
@@ -151,9 +157,7 @@ class TimelineEntry:
     new_sentences: list[str] = field(default_factory=list)
     repeated_sentences: list[str] = field(default_factory=list)
     is_first_report: bool = False
-
-
-NOVELTY_THRESHOLD = 0.6
+    sentence_assessments: list[TimelineSentenceAssessment] = field(default_factory=list)
 
 
 def sentence_is_new(
@@ -171,11 +175,13 @@ def build_timeline(
 ) -> list[TimelineEntry]:
     """Order a story's articles by publication time and mark new information.
 
-    The earliest article in the dataset is labelled ``is_first_report``; this is
-    the earliest *available* report, not proof of who reported it first.
+    The earliest dated non-duplicate article is labelled ``is_first_report``;
+    all-undated stories have none. This is the earliest *available* dated
+    report, not proof of who reported it first. Sentence scores use preceding
+    reports only, and represent every eligible sentence for later comparisons.
     """
     entries: list[TimelineEntry] = []
-    seen: list[set[str]] = []
+    seen = TimelineComparisonPool()
     ordered = sorted(
         bundle.articles,
         key=lambda a: (
@@ -190,14 +196,16 @@ def build_timeline(
             continue
         new_sentences: list[str] = []
         repeated: list[str] = []
+        assessments: list[TimelineSentenceAssessment] = []
         if not article.is_near_duplicate:
-            for sentence in split_sentences(article.body_text):
-                if sentence_is_new(sentence, seen):
-                    new_sentences.append(truncate(sentence, 320))
-                    seen.append(token_set(sentence))
-                else:
-                    repeated.append(truncate(sentence, 320))
-        is_first = not article.is_near_duplicate and not first_independent_seen
+            assessments = assess_report_sentences(article, seen)
+            new_sentences = [a.text for a in assessments if a.status == "potentially_new"]
+            repeated = [a.text for a in assessments if a.status == "lexical_overlap"]
+        is_first = (
+            not article.is_near_duplicate
+            and article.published_at is not None
+            and not first_independent_seen
+        )
         if is_first:
             first_independent_seen = True
         entries.append(
@@ -209,6 +217,7 @@ def build_timeline(
                 duplicate_of_article_id=article.duplicate_of_article_id,
                 new_sentences=new_sentences,
                 repeated_sentences=repeated,
+                sentence_assessments=assessments,
                 is_first_report=is_first,
             )
         )

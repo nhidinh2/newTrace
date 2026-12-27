@@ -278,3 +278,55 @@ the stored article population and groups domains. The two reads are live views
 under the caller's database isolation; concurrent ingestion can move pages or
 make totals and rows momentarily differ. No background cache, external request,
 model initialization or database migration is required by the audit service.
+
+### Inspectable timeline comparisons
+
+`stories.build_timeline` and `timeline_evidence.assess_report_sentences` serve
+both the Story page and `GET /stories/{id}/timeline`. Non-duplicate reports sort
+by UTC publication time and article ID, with missing dates last. Only dated
+non-duplicates can receive the earliest-available-report marker. Equal dates
+use a deterministic ID tie break, not an inferred chronology.
+
+Each sentence in the current `Article.body_text` (headline plus preferred
+excerpt/description) receives a zero-based sentence index and one assessment:
+`insufficient_tokens` for fewer than four unique normalized tokens;
+`lexical_overlap` when the largest token-set Jaccard is at least 0.6;
+otherwise `potentially_new`. Eligible candidates are **all** qualifying sentences
+in preceding non-duplicate reports, including ones previously marked as overlap.
+Sentences from the current report enter the pool only after its assessment.
+The first candidate in comparison order wins exact score ties. A positive best
+match remains inspectable even below threshold; null means no positive overlap,
+or no eligible comparisons (distinguished by status and comparison count).
+
+Assessments include unique-token/comparison counts and the best match's article
+ID, sentence index, URL, domain, date, score and temporal relation. Previews are
+limited to 320 characters with truncation flags; complete sentences determine
+scores. The existing `new_sentences`/`repeated_sentences` fields remain, now
+derived from these assessments. Short sentences are no longer called repeated,
+same-report repetition cannot masquerade as earlier reporting, and overlapping
+intermediate reports are no longer discarded as future comparison candidates.
+Near-duplicates remain visible but receive no assessments and supply no evidence.
+
+The API and full UI JSON download carry schema version 1, policy and threshold;
+the download adds generation time and includes all rows regardless of selection.
+The UI resets invalid report/sentence selections after live edits or deletions,
+renders passages as plain text and offers HTTP(S) compared-source links only.
+The endpoint retains two SELECTs for a cold existing story, with no model,
+network or application writes. Reads reflect current local text, not historical
+article versions or an isolated snapshot. Sentence indices can change after edits.
+
+An inverted token index prunes known-zero-overlap candidates. Identical token
+sets retain only their earliest passage, since later ones cannot improve a
+score or win the tie. Both are exact pruning rules, not approximations. The
+comparison count still describes the entire eligible earlier-sentence population,
+including collapsed token sets. No earlier eligible population is sampled away.
+The service retains unique token sets, their earliest text, token postings and
+one best match per assessment, not a matrix of pair scores. Crowded shared-token
+populations still have quadratic worst-case sentence-pair work, with token-set
+and candidate-ordering costs; retained text/token/posting/assessment storage is
+linear in input size. Structural regression checks establish pruning behavior,
+not a latency benchmark.
+Lexical overlap can miss paraphrases and can match contradictory numbers or
+negation; it establishes neither copying nor truth, agreement, contradiction,
+ownership independence or complete news coverage. No automatic claim/stance
+labels or stored records change.

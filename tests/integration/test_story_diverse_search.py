@@ -317,4 +317,8 @@ page.run()
     assert not test.exception
     assert test.header[0].value == "Story"
     assert test.selectbox[0].value == test.session_state["story_id"]
-    assert test.query_params["story"] == [str(test.session_state["story_id"])]
+    # AppTest versions expose this single query value as a scalar or a list.
+    query_story = test.query_params["story"]
+    assert (query_story if isinstance(query_story, list) else [query_story]) == [
+        str(test.session_state["story_id"])
+    ]

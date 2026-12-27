@@ -8,6 +8,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from newstrace.summarization.base import Evidence, StorySummary, SummaryStatement
+from newstrace.timeline_evidence import (
+    MIN_SENTENCE_TOKENS,
+    NOVELTY_THRESHOLD,
+    TIMELINE_COMPARISON_NOTE,
+    TimelineSentenceAssessment,
+)
 
 # What a search may ask for, and what the dimensionality sweep can fit. BM25
 # is served by the full-text index, so it is queryable but not projectable.
@@ -125,12 +131,17 @@ class TimelineEntryResponse(BaseModel):
     is_first_report: bool = False
     new_sentences: list[str] = Field(default_factory=list)
     repeated_sentences: list[str] = Field(default_factory=list)
+    sentence_assessments: list[TimelineSentenceAssessment] = Field(default_factory=list)
 
 
 class TimelineResponse(BaseModel):
+    schema_version: Literal[1] = 1
     story_id: int
     display_title: str
     entries: list[TimelineEntryResponse] = Field(default_factory=list)
+    novelty_threshold: float = NOVELTY_THRESHOLD
+    min_sentence_tokens: int = MIN_SENTENCE_TOKENS
+    comparison_note: str = TIMELINE_COMPARISON_NOTE
     note: str = (
         "Ordering reflects publication timestamps in this dataset only; the earliest "
         "available report is not proof of who reported a claim first."

@@ -33,6 +33,18 @@ The Timeline tab includes daily reporting activity in UTC, with near-duplicates
 in a separate series. These are article counts, not independent-source counts.
 Undated articles are counted separately and remain in the report list below.
 
+The **Inspect wording overlap** panel explains timeline novelty labels with
+side-by-side passages, the closest preceding report, full-precision Jaccard
+scores in JSON, and publication-order caveats. Choose any non-duplicate report
+and sentence; the download always includes the complete timeline, regardless of
+selection. `GET /stories/{id}/timeline` exposes the same `sentence_assessments`,
+threshold, minimum unique-token count and comparison policy. Short sentences
+remain unclassified, and sentences never use their own report as prior evidence.
+All eligible preceding sentences remain candidates, including overlapping ones.
+These are wording comparisons, not evidence that facts are new, reports agree,
+or a publisher copied another. Equal timestamps and missing dates do not establish
+who reported first; all-undated stories have no earliest-report marker.
+
 ## Quickstart
 
 No API key, no GPU, no network — the demo runs on committed fixtures.
