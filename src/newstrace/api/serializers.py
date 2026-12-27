@@ -75,6 +75,7 @@ def timeline_entry_to_schema(entry: TimelineEntry) -> TimelineEntryResponse:
         is_first_report=entry.is_first_report,
         new_sentences=entry.new_sentences,
         repeated_sentences=entry.repeated_sentences,
+        sentence_assessments=entry.sentence_assessments,
     )
 
 

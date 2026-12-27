@@ -11,13 +11,14 @@ import html
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
 import streamlit as st
 from sqlalchemy import func, select
 
 from newstrace import __version__
-from newstrace.api.serializers import claim_to_schema
+from newstrace.api.serializers import claim_to_schema, timeline_entry_to_schema
 from newstrace.claims.evidence import load_claims
 from newstrace.config import get_llm_settings, get_settings, load_topics
 from newstrace.coverage import corpus_coverage
@@ -28,16 +29,19 @@ from newstrace.ingestion.pipeline import latest_run
 from newstrace.models import Article, EvaluationRun, IngestionRun, StoryCluster
 from newstrace.representations.embedder import detect_device, get_embedder
 from newstrace.representations.registry import available_representations
+from newstrace.schemas import TimelineResponse
 from newstrace.search import SearchFilters, SearchRequest
 from newstrace.search import search as run_search
 from newstrace.stories import (
     StoryArticles,
+    TimelineEntry,
     build_story_activity,
     build_timeline,
     list_stories,
     load_story,
 )
 from newstrace.summarization.extractive import ExtractiveSummarizer
+from newstrace.timeline_evidence import NOVELTY_THRESHOLD, TIMELINE_COMPARISON_NOTE
 from newstrace.utils import truncate
 
 # Centered, not wide: a single reading column. The inspection tables scroll
@@ -393,6 +397,95 @@ def render_story_activity(bundle: StoryArticles) -> None:
         )
 
 
+def render_timeline_evidence(bundle: StoryArticles, entries: list[TimelineEntry]) -> None:
+    st.markdown("### Inspect wording overlap")
+    st.caption(TIMELINE_COMPARISON_NOTE)
+    payload = TimelineResponse(
+        story_id=bundle.story.id,
+        display_title=bundle.story.display_title,
+        entries=[timeline_entry_to_schema(entry) for entry in entries],
+    ).model_dump(mode="json")
+    payload["generated_at_utc"] = datetime.now(UTC).isoformat()
+    st.download_button(
+        "Download timeline evidence (JSON)",
+        data=json.dumps(payload, ensure_ascii=False, indent=2),
+        file_name=f"story-{bundle.story.id}-timeline-evidence.json",
+        mime="application/json",
+        key=f"timeline-download-{bundle.story.id}",
+    )
+    choices = {entry.article.id: entry for entry in entries if entry.sentence_assessments}
+    if not choices:
+        st.info("No non-duplicate report sentences to compare in this story.")
+        return
+    report_key = f"timeline-evidence-{bundle.story.id}-report"
+    if st.session_state.get(report_key) not in choices:
+        st.session_state[report_key] = next(iter(choices))
+    selected = st.selectbox(
+        "Report to inspect",
+        list(choices),
+        format_func=lambda aid: (
+            f"{aid} · {choices[aid].article.source_domain} · {choices[aid].article.title}"
+        ),
+        key=report_key,
+    )
+    assessments = choices[selected].sentence_assessments
+    sentence_key = f"timeline-evidence-{bundle.story.id}-{selected}-sentence"
+    if st.session_state.get(sentence_key) not in range(len(assessments)):
+        st.session_state[sentence_key] = 0
+    index = st.selectbox(
+        "Sentence to inspect",
+        list(range(len(assessments))),
+        format_func=lambda i: (
+            f"{i + 1} · {assessments[i].status.replace('_', ' ')} · {assessments[i].text[:72]}"
+        ),
+        key=sentence_key,
+    )
+    assessment = assessments[index]
+    st.caption(
+        f"{assessment.status.replace('_', ' ')} · {assessment.token_count} unique tokens · "
+        f"{assessment.compared_sentence_count} preceding sentences compared · "
+        f"overlap threshold ≥ {NOVELTY_THRESHOLD:.2f}"
+    )
+    current, previous = st.columns(2)
+    with current:
+        st.markdown("**Selected passage**")
+        st.text(assessment.text)
+        if assessment.text_truncated:
+            st.caption("Preview truncated; comparison uses the full sentence.")
+    with previous:
+        st.markdown("**Closest preceding passage**")
+        match = assessment.best_match
+        if match is None:
+            if assessment.status == "insufficient_tokens":
+                st.info("Fewer than four unique tokens; no novelty classification attempted.")
+            elif not assessment.compared_sentence_count:
+                st.info("No eligible preceding sentences; novelty has no comparison evidence.")
+            else:
+                st.info("No shared tokens with eligible preceding sentences (Jaccard 0.00).")
+        else:
+            st.text(match.text)
+            st.caption(
+                f"Article {match.article_id} · sentence {match.sentence_index + 1} · "
+                f"{match.source_domain} · {fmt_time(match.published_at)} · "
+                f"Jaccard {match.similarity:.4f}"
+            )
+            relation = {
+                "earlier_publication": "Earlier dataset publication timestamp.",
+                "equal_publication": "Equal timestamps; article ID breaks the tie, not chronology.",
+                "unknown_publication": "Missing publication timestamp; chronology is unknown.",
+            }
+            st.caption(relation[match.temporal_relation])
+            if match.text_truncated:
+                st.caption("Preview truncated; comparison uses the full sentence.")
+            try:
+                url = urlsplit(match.url)
+                safe = url.scheme in {"http", "https"} and bool(url.netloc)
+            except ValueError:
+                safe = False
+            if safe:
+                st.link_button("Open compared source", match.url)
+
+
 def page_story_detail() -> None:
     st.header("Story")
     # Deep links are user input. Parse once, before either a database lookup or
@@ -477,7 +570,8 @@ def page_story_detail() -> None:
                 "Ordering reflects publication timestamps in this dataset only. The earliest "
                 "available report is not proof of who reported a claim first."
             )
-            for entry in build_timeline(bundle):
+            entries = build_timeline(bundle)
+            for entry in entries:
                 label = f"{fmt_time(entry.published_at)} — {entry.article.source_domain}"
                 if entry.is_first_report:
                     label += "  ⟵ earliest available report"
@@ -487,13 +581,19 @@ def page_story_detail() -> None:
                     st.markdown(f"**{entry.article.title}**")
                     st.markdown(f"[{entry.article.url}]({entry.article.url})")
                     if entry.new_sentences:
-                        st.markdown("**Potentially new in this report**")
+                        st.markdown("**Potentially new wording (lexical heuristic)**")
                         for sentence in entry.new_sentences:
-                            st.markdown(f"- {sentence}")
+                            st.text(sentence)
                     if entry.repeated_sentences:
-                        st.markdown("**Already reported**")
+                        st.markdown("**Wording overlap in preceding reports**")
                         for sentence in entry.repeated_sentences[:3]:
-                            st.markdown(f"- {sentence}")
+                            st.text(sentence)
+                    short = sum(
+                        a.status == "insufficient_tokens" for a in entry.sentence_assessments
+                    )
+                    if short:
+                        st.caption(f"{short} short sentence(s) left unclassified; inspect below.")
+            render_timeline_evidence(bundle, entries)
 
         with tab_summary:
             summary = ExtractiveSummarizer(session).summarize_bundle(bundle)
