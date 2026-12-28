@@ -284,6 +284,13 @@ population counts. Truncated runs omit published reference rows; full local
 runs label them as context rather than verified reproductions. See
 [the benchmark audit contract](docs/evaluation.md#auditing-the-story-clustering-benchmark).
 
+New final test results also include an exact split/merge error dossier in
+`metrics.json` and `results.md`: pair counts, the five largest error groups per
+kind, and bounded document examples with original dataset IDs, titles, sources
+and dates. These witnesses help inspect failures without reclustering; they do
+not establish their causes. See [the error-analysis contract](docs/evaluation.md#inspecting-clustering-errors)
+before using held-out examples to guide changes.
+
 ## Serving the index
 
 The retrieval numbers above are scan times. What a query actually costs is a

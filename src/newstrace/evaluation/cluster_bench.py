@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ftplib
 import hashlib
+import html
 import json
 import math
 import time
@@ -46,6 +47,7 @@ from sqlalchemy.orm import Session
 
 from newstrace.clustering.online import OnlineClusterer, default_threshold
 from newstrace.config import Settings, get_settings
+from newstrace.evaluation.cluster_errors import analyze_cluster_errors
 from newstrace.evaluation.clustering import evaluate_clustering
 from newstrace.logging import get_logger
 from newstrace.models import Article, Base, StoryCluster
@@ -438,11 +440,15 @@ def _score(
     threshold: float,
     settings: Settings,
     config: ClusterBenchConfig,
+    *,
+    explain: bool = False,
 ) -> dict[str, Any]:
     predicted, seconds = cluster_stream(
         documents, vectors, threshold=threshold, settings=settings, window_hours=config.window_hours
     )
-    metrics = evaluate_clustering(_truth(documents), predicted).as_dict()
+    truth = _truth(documents)
+    analysis = _error_analysis(documents, truth, predicted) if explain else None
+    metrics = evaluate_clustering(truth, predicted).as_dict()
     return {
         "threshold": round(float(threshold), 4),
         "title_weight": round(settings.cluster_title_overlap_weight, 4),
@@ -451,7 +457,36 @@ def _score(
         **metrics,
         "cluster_seconds": round(seconds, 2),
         "articles_per_second": round(len(documents) / seconds, 1) if seconds else None,
+        **({"error_analysis": analysis} if explain else {}),
     }
+
+
+def _error_analysis(
+    documents: Sequence[BenchDocument], truth: dict[int, int], predicted: dict[int, int]
+) -> dict[str, Any]:
+    analysis = analyze_cluster_errors(truth, predicted)
+    selected = {
+        item
+        for kind in ("splits", "merges")
+        for group in analysis[kind]
+        for partition in group["partitions"]
+        for item in partition["sample_item_ids"]
+    }
+    analysis["documents"] = [
+        {
+            "item_id": item,
+            "doc_id": documents[item - 1].doc_id,
+            "gold_label": documents[item - 1].cluster,
+            "gold_label_id": truth[item],
+            "predicted_label": predicted[item],
+            "title_preview": documents[item - 1].title[:320],
+            "title_truncated": len(documents[item - 1].title) > 320,
+            "source": documents[item - 1].source,
+            "published_at": documents[item - 1].published_at.isoformat(),
+        }
+        for item in sorted(selected)
+    ]
+    return analysis
 
 
 def _describe(documents: Sequence[BenchDocument]) -> dict[str, Any]:
@@ -554,13 +589,26 @@ def run_cluster_bench(
             ):
                 variants[name] = (fitted, *_sweep(dev, dev_vectors, fitted, config, name))
 
-    results = [{"setting": "shipped", **_score(test, test_vectors, shipped, settings, config)}]
+    results = [
+        {
+            "setting": "shipped",
+            **_score(test, test_vectors, shipped, settings, config, explain=True),
+        }
+    ]
     if tuned is not None and abs(tuned - shipped) > 1e-9:
         results.append(
-            {"setting": "dev-tuned", **_score(test, test_vectors, tuned, settings, config)}
+            {
+                "setting": "dev-tuned",
+                **_score(test, test_vectors, tuned, settings, config, explain=True),
+            }
         )
     for name, (fitted, _, threshold) in variants.items():
-        results.append({"setting": name, **_score(test, test_vectors, threshold, fitted, config)})
+        results.append(
+            {
+                "setting": name,
+                **_score(test, test_vectors, threshold, fitted, config, explain=True),
+            }
+        )
     for row in results:
         logger.info(
             "test %s threshold=%.3f pairwise F1=%.4f B-cubed F1=%.4f",
@@ -654,6 +702,7 @@ def render_table(metrics: dict[str, Any]) -> str:
         lines.append(
             f"| {row['system']} | {row['f1']:.1f} | {row['precision']:.1f} | {row['recall']:.1f} |"
         )
+    lines.extend(_render_errors(metrics.get("results", [])))
     inputs = dataset.get("input_audit") or {}
     if inputs:
         lines += [
@@ -693,3 +742,71 @@ def render_table(metrics: dict[str, Any]) -> str:
     for note in metrics.get("notes", []):
         lines.append(f"- {note}")
     return "\n".join(lines) + "\n"
+
+
+def _plain_cell(value: Any) -> str:
+    """Opaque dataset fields must not introduce Markdown, HTML or extra rows."""
+    return "".join(
+        f"&#{ord(char)};" if char in r"\`*_[]|~" else html.escape(char)
+        for char in " ".join(str(value).split())
+    )
+
+
+def _render_errors(results: list[dict[str, Any]]) -> list[str]:
+    lines = ["", "## Test split and merge errors", ""]
+    for row in results:
+        lines += [f"### {_plain_cell(row['setting'])}", ""]
+        audit = row.get("error_analysis")
+        if not audit:
+            lines += ["Error analysis unavailable for this historical result.", ""]
+            continue
+        lines += [
+            f"Exact pairs: {audit['true_positive_pairs']} correct co-memberships; "
+            f"{audit['false_positive_pairs']} false merges; "
+            f"{audit['false_negative_pairs']} missed co-memberships; "
+            f"{audit['true_negative_pairs']} correct separations.",
+            "",
+            f"{audit['split_story_count']} gold stories split; "
+            f"{audit['merged_cluster_count']} predicted clusters merge gold stories. "
+            f"Showing up to {audit['example_limit']} groups per kind, "
+            f"{audit['partition_limit']} partitions per group and "
+            f"{audit['member_limit']} documents per partition. "
+            "Witness pairs cross different partitions; all counts include omitted examples.",
+            f" Omitted groups: {audit['omitted_split_stories']} splits and "
+            f"{audit['omitted_merged_clusters']} merges.",
+            "",
+            "| Error | Group label | Items | Error pairs | Partitions | Witness stream IDs |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
+        ]
+        for kind, name in (("splits", "Split gold story"), ("merges", "Merged prediction")):
+            for group in audit[kind]:
+                witness = ", ".join(str(i) for i in group["witness_item_ids"])
+                lines.append(
+                    f"| {name} | {group['label']} | {group['items']} | "
+                    f"{group['error_pairs']} | {group['partition_count']} | {witness} |"
+                )
+        if audit["documents"]:
+            lines += [
+                "",
+                "Example documents (stream IDs are one-based positions in the selected test "
+                "stream; gold labels below are the original dataset strings):",
+                "",
+                "| Stream ID | Dataset ID | Gold ID | Gold story | Prediction | "
+                "Published | Source | Title preview |",
+                "| ---: | --- | ---: | --- | ---: | --- | --- | --- |",
+            ]
+            for doc in audit["documents"]:
+                title = doc["title_preview"] + (" [truncated]" if doc["title_truncated"] else "")
+                values = [
+                    doc["item_id"],
+                    doc["doc_id"],
+                    doc["gold_label_id"],
+                    doc["gold_label"],
+                    doc["predicted_label"],
+                    doc["published_at"],
+                    doc["source"],
+                    title,
+                ]
+                lines.append("| " + " | ".join(_plain_cell(v) for v in values) + " |")
+        lines += ["", audit["policy"], ""]
+    return lines
