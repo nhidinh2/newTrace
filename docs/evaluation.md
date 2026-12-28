@@ -222,6 +222,52 @@ Held-out clustering quality, full-dimensional representation:
 Compressed representations lose little: gaussian_rp at d=256 matches the
 full-dimensional B-cubed F1 to three decimals, and even d=32 stays near 0.887.
 
+## Inspecting clustering errors
+
+`make cluster-bench` now saves `results[*].error_analysis` (schema version 1)
+alongside each **final test** setting and renders it in `results.md`. The
+assignments are the same ones used for the reported metrics: no second replay,
+encoding or application-database access is needed. Dev sweeps do not collect
+examples. Historical artifacts without this field explicitly render the
+analysis as unavailable; they are not rewritten.
+
+Counts cover every selected labelled test item. Missing predictions fail final
+scoring rather than silently shrinking the analysis; additional unlabelled
+predictions are excluded and counted. A false merge is a pair with different
+gold labels but the same prediction; a missed co-membership (split error) is a
+same-gold pair with different predictions. True positives and true negatives
+complete the pair population. Counts use integer contingency-cell arithmetic,
+without enumerating all document pairs or materializing a pair matrix.
+
+The dossier ranks gold stories by their missed-pair counts and predicted
+clusters by their false-merge counts, descending, breaking ties by numeric
+label. It retains five groups per kind, five partitions per group (size
+descending, label ascending), and the three smallest stream item IDs per cell.
+Total/omitted groups, partitions and members are explicit in JSON. Every group
+includes a concrete witness pair crossing two retained partitions. All pair
+counts include omitted examples. Retained document metadata is deduplicated,
+at most 150 rows per setting; title previews cap at 320 characters and flag
+truncation. Source strings and original dataset IDs are preserved. The output
+is bounded in row count, not in the byte length of opaque identifiers/sources.
+The contingency tables and per-cell samples still require memory linear in
+the selected corpus; this does not bound the clusterer's runtime or memory.
+
+`item_id` is the one-based position in the chronologically selected test stream,
+not an application article ID. `doc_id` and `gold_label` are original dataset
+strings; `gold_label_id` maps the numeric group labels used by the scorer.
+Prediction labels are local to that replay. Inspect the witness IDs in the
+document table, or use the partition memberships in JSON. Untrusted text is
+escaped in Markdown tables and no external source links are invented.
+
+These are deterministic examples of the largest pair-count errors, not random
+samples, confirmed causal explanations or evidence of independent reporting.
+Large stories dominate pair counts; inspect small stories separately when that
+matters. Labels and local provenance remain unverified, and a prefix run covers
+only its selected documents. Reviewing test errors is exploratory: selecting
+thresholds or designing changes from these examples consumes the holdout.
+Use dev for tuning and a fresh untouched evaluation population for subsequent
+quality claims. No published metrics are recomputed by this feature.
+
 ## Graph and random walks
 
 The graph over the 135-article corpus has **575 nodes and 2,128 edges** in a
