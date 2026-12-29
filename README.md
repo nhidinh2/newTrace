@@ -6,6 +6,13 @@ Real-time news **story** tracker: it ingests AI and technology news, groups the
 articles that cover the same event into one evolving story, and answers queries
 with summaries where every statement links back to the reporting it came from.
 
+The Story page's **Inspect summary citations** panel shows every citation's ID
+resolution, cited passage and unique-token coverage against the selected statement.
+Download the complete JSON audit, or read `citation_audit` in
+`POST /summaries/story/{id}`. Missing and ambiguous evidence IDs remain visible;
+coverage requires every ID on a statement to resolve uniquely. Wording overlap
+is a review aid, not a truth, entailment or source-independence score.
+
 The interesting part is the measurement: **how much can you compress the
 embeddings of a live news stream before retrieval quality suffers?** On a
 30-day live corpus a 12× smaller index ranked no worse — while returning a

@@ -11,6 +11,7 @@ import html
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
 import streamlit as st
@@ -37,6 +38,8 @@ from newstrace.stories import (
     list_stories,
     load_story,
 )
+from newstrace.summarization.audit import audit_summary_citations
+from newstrace.summarization.base import StorySummary
 from newstrace.summarization.extractive import ExtractiveSummarizer
 from newstrace.utils import truncate
 
@@ -393,6 +396,67 @@ def render_story_activity(bundle: StoryArticles) -> None:
         )
 
 
+def render_summary_citation_audit(summary: StorySummary) -> None:
+    audit = audit_summary_citations(summary)
+    with st.expander("Inspect summary citations"):
+        st.caption(audit.note)
+        st.write(
+            f"{audit.fully_resolved_statements}/{audit.statement_count} "
+            "statements fully resolved · "
+            f"{audit.resolved_reference_count}/{audit.reference_count} citation IDs resolved · "
+            f"{audit.lexical_overlap_count}/{audit.reference_count} citations with lexical overlap"
+        )
+        st.download_button(
+            "Download summary citation audit",
+            data=audit.model_dump_json(indent=2),
+            file_name=f"story-{summary.story_id}-summary-citations.json",
+            mime="application/json",
+            key=f"summary_audit_download_{summary.story_id}",
+        )
+        if not audit.statements:
+            st.info("No summary statements to inspect.")
+            return
+        options = list(range(len(audit.statements)))
+        key = f"summary_audit_statement_{summary.story_id}"
+        if st.session_state.get(key) not in options:
+            st.session_state[key] = options[0]
+        selected = st.selectbox(
+            "Summary statement",
+            options,
+            format_func=lambda i: f"{i + 1}. {truncate(audit.statements[i].text, 90)}",
+            key=key,
+        )
+        statement = audit.statements[selected]
+        st.text(statement.text)
+        if statement.repeated_reference_count:
+            st.caption(f"{statement.repeated_reference_count} repeated citation IDs counted once.")
+        if not statement.citations:
+            st.warning("This statement has no citations.")
+        for citation in statement.citations:
+            st.write(f"Citation {citation.evidence_id}: {citation.status.replace('_', ' ')}")
+            if citation.token_coverage is not None:
+                st.caption(
+                    f"Statement-token coverage: {citation.token_coverage:.1%} · "
+                    f"{citation.matched_tokens}/{statement.statement_tokens} unique tokens · "
+                    f"lexical threshold {audit.overlap_threshold:.0%}"
+                )
+            evidence = citation.evidence
+            if evidence is not None:
+                st.text(evidence.excerpt if citation.passage_field == "excerpt" else evidence.title)
+                st.caption(
+                    f"Article {evidence.article_id} · {evidence.source_domain} · "
+                    f"passage: {citation.passage_field}"
+                    + (" · near-duplicate" if evidence.is_near_duplicate else "")
+                )
+                try:
+                    parsed = urlsplit(evidence.url)
+                    safe_url = parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+                except ValueError:
+                    safe_url = False
+                if safe_url:
+                    st.link_button("Open cited report", evidence.url)
+
+
 def page_story_detail() -> None:
     st.header("Story")
     # Deep links are user input. Parse once, before either a database lookup or
@@ -500,8 +564,9 @@ def page_story_detail() -> None:
             index = summary.evidence_index()
             st.caption(
                 f"Method: {summary.method.replace('_', ' ')} · "
-                f"every statement cited: {summary.citation_coverage():.0%}"
+                f"statements with all citation IDs resolved: {summary.citation_coverage():.0%}"
             )
+            render_summary_citation_audit(summary)
             sections = {
                 "new_developments": "New developments",
                 "repeated_reporting": "Repeated across independent sources",
@@ -516,7 +581,10 @@ def page_story_detail() -> None:
                 for statement in items:
                     st.markdown(f"- {statement.text}")
                     for eid in statement.evidence_ids:
-                        ev = index[eid]
+                        ev = index.get(eid)
+                        if ev is None:
+                            st.caption(f"Citation {eid} does not resolve uniquely; inspect above.")
+                            continue
                         flag = " *(near-duplicate)*" if ev.is_near_duplicate else ""
                         st.caption(
                             f"    ↳ {ev.source_domain} · {fmt_time(ev.published_at)} · "

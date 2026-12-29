@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from newstrace.db import get_db
 from newstrace.schemas import SummaryRequest, SummaryResponse
+from newstrace.summarization.audit import audit_summary_citations
 from newstrace.summarization.extractive import ExtractiveSummarizer
 from newstrace.utils import utcnow
 
@@ -37,4 +38,5 @@ def summarize_story(
         summary=summary,
         citation_coverage=summary.citation_coverage(),
         statement_count=len(summary.statements),
+        citation_audit=audit_summary_citations(summary),
     )

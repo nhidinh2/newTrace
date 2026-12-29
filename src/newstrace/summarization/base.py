@@ -6,6 +6,7 @@ without valid evidence is dropped -- never rendered.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
@@ -70,18 +71,25 @@ class StorySummary(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
     def evidence_index(self) -> dict[str, Evidence]:
-        return {e.evidence_id: e for e in self.evidence}
+        """Only unambiguous evidence IDs may resolve a citation."""
+        counts = Counter(e.evidence_id for e in self.evidence)
+        return {e.evidence_id: e for e in self.evidence if counts[e.evidence_id] == 1}
 
     def citation_coverage(self) -> float:
         if not self.statements:
             return 0.0
-        cited = sum(1 for s in self.statements if s.evidence_ids)
+        known = set(self.evidence_index())
+        cited = sum(1 for s in self.statements if s.evidence_ids and set(s.evidence_ids) <= known)
         return cited / len(self.statements)
 
     def validate_citations(self) -> list[str]:
-        """Return the ids of statements whose citations do not resolve."""
+        """Return the text of statements with absent or non-unique citations."""
         known = set(self.evidence_index())
-        return [s.text for s in self.statements if not set(s.evidence_ids) <= known]
+        return [
+            s.text
+            for s in self.statements
+            if not s.evidence_ids or not set(s.evidence_ids) <= known
+        ]
 
 
 class Summarizer(Protocol):
