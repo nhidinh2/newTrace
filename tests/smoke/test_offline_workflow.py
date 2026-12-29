@@ -105,6 +105,9 @@ def test_offline_experiment_writes_reproducible_artifacts(
     assert metrics["results"]
     assert metrics["split"]["test_count"] > 0
     assert metrics["judgment_source"] == "synthetic_fixture_labels"
+    assert metrics["summaries"]["citation_metrics_version"] == 2
+    assert metrics["summaries"]["citation_resolution_rate"] == 1.0
+    assert 0 <= metrics["summaries"]["citation_lexical_precision"] <= 1
 
     # The reported query count must be the number of queries actually scored:
     # duplicate query texts collapse when rankings are keyed by text.

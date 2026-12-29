@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from newstrace.summarization.audit import SummaryCitationAudit
 from newstrace.summarization.base import Evidence, StorySummary, SummaryStatement
 
 # What a search may ask for, and what the dimensionality sweep can fit. BM25
@@ -268,6 +269,7 @@ class SummaryResponse(BaseModel):
     summary: StorySummary
     citation_coverage: float
     statement_count: int
+    citation_audit: SummaryCitationAudit
 
 
 class ExperimentRequest(BaseModel):

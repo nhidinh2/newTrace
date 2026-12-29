@@ -8,10 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from newstrace.summarization.audit import SUPPORT_THRESHOLD, audit_summary_citations
 from newstrace.summarization.base import StorySummary
 from newstrace.utils import jaccard, token_set
-
-SUPPORT_THRESHOLD = 0.6
 
 
 @dataclass
@@ -24,6 +23,8 @@ class SummaryMetrics:
     statements: int = 0
     single_source_statements: int = 0
     disputed_statements: int = 0
+    citation_resolution_rate: float = 0.0
+    citation_lexical_precision: float = 0.0
 
     def as_dict(self) -> dict[str, float]:
         return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in self.__dict__.items()}
@@ -46,6 +47,7 @@ def statement_supported(statement_text: str, excerpts: list[str]) -> bool:
 
 def evaluate_summary(summary: StorySummary) -> SummaryMetrics:
     index = summary.evidence_index()
+    audit = audit_summary_citations(summary)
     total = len(summary.statements)
     if total == 0:
         return SummaryMetrics()
@@ -56,18 +58,18 @@ def evaluate_summary(summary: StorySummary) -> SummaryMetrics:
     seen_tokens: list[set[str]] = []
     redundant = 0
 
-    for statement in summary.statements:
-        excerpts = []
-        for eid in statement.evidence_ids:
+    for statement, assessment in zip(summary.statements, audit.statements, strict=True):
+        for eid in dict.fromkeys(statement.evidence_ids):
             evidence = index.get(eid)
             if evidence is None:
                 continue
-            excerpts.append(evidence.excerpt or evidence.title)
             if not evidence.is_near_duplicate:
-                domains.add(evidence.source_domain)
+                domain = evidence.source_domain.strip().lower()
+                if domain:
+                    domains.add(domain)
         if statement.evidence_ids:
             cited += 1
-        if statement_supported(statement.text, excerpts):
+        if any(c.status == "lexical_overlap" for c in assessment.citations):
             supported += 1
         tokens = token_set(statement.text)
         if any(jaccard(tokens, prior) > 0.8 for prior in seen_tokens):
@@ -75,7 +77,7 @@ def evaluate_summary(summary: StorySummary) -> SummaryMetrics:
         seen_tokens.append(tokens)
 
     return SummaryMetrics(
-        citation_coverage=cited / total,
+        citation_coverage=audit.fully_resolved_statements / total,
         citation_precision=supported / max(1, cited),
         unsupported_claim_rate=(cited - supported) / max(1, cited),
         redundancy_rate=redundant / total,
@@ -83,4 +85,6 @@ def evaluate_summary(summary: StorySummary) -> SummaryMetrics:
         statements=total,
         single_source_statements=sum(1 for s in summary.statements if s.is_single_source),
         disputed_statements=sum(1 for s in summary.statements if s.is_disputed),
+        citation_resolution_rate=audit.resolved_reference_count / max(1, audit.reference_count),
+        citation_lexical_precision=audit.lexical_overlap_count / max(1, audit.reference_count),
     )

@@ -839,6 +839,7 @@ def _summary_metrics(session: Session) -> dict[str, Any]:
         rows.append(evaluate_summary(summary).as_dict())
     if not rows:
         return {
+            "citation_metrics_version": 2,
             "stories_evaluated": without_statements,
             "stories_with_statements": 0,
             "stories_without_statements": without_statements,
@@ -847,6 +848,7 @@ def _summary_metrics(session: Session) -> dict[str, Any]:
     statements = float(sum(r["statements"] for r in rows))
     cited = float(sum(r["citation_coverage"] * r["statements"] for r in rows))
     return {
+        "citation_metrics_version": 2,
         "stories_evaluated": len(rows) + without_statements,
         "stories_with_statements": len(rows),
         "stories_without_statements": without_statements,

@@ -250,6 +250,64 @@ hubs, which is not the same as relevance. Reported as measured.
 
 ## Summaries and evidence
 
+### Citation audit and current metric definitions
+
+Summary metric output now includes `citation_metrics_version: 2`. Existing
+committed benchmark artifacts below retain their original measurements and
+definitions; they have not been regenerated. A missing version does not imply
+that an old artifact was audited.
+
+`citation_coverage` is the fraction of statements with at least one citation and
+**all** citation IDs resolving to exactly one evidence record in that summary.
+Duplicate evidence IDs are ambiguous, even if their contents match. A repeated
+reference within one statement is counted once. Each statement's references
+are evaluated separately, even if another statement cites the same evidence.
+`StorySummary.validate_citations()` and `drop_uncited` use the same resolution
+rule. Blank/default citation lists do not count as covered.
+
+The existing `citation_precision` remains a **statement-level lexical heuristic**:
+the fraction of statements carrying citation IDs whose tokens have at least
+60% coverage in any one uniquely resolved cited passage. Its complement is the
+legacy `unsupported_claim_rate`; neither name establishes factual support.
+Two additional rates expose citations that this any-passage heuristic hides:
+
+| metric | numerator / denominator |
+| --- | --- |
+| `citation_resolution_rate` | uniquely resolved references / all distinct statement-to-evidence references |
+| `citation_lexical_precision` | references meeting the 60% lexical threshold / all distinct statement-to-evidence references |
+
+Zero denominators produce zero, with explicit reference/statement populations
+in the audit. Experiment rates are macro-averaged over nonempty summaries from
+the ten largest stories. Existing `citation_coverage_micro` weights by statements.
+Source-domain diversity counts trimmed, lowercase nonblank domains of resolved,
+non-duplicate citations; it does not verify ownership independence.
+
+`POST /summaries/story/{id}` returns a schema-1 `citation_audit` with every
+statement and citation, all supplied evidence records (including ambiguous and
+uncited records), summary method, source-summary timestamp when available, UTC
+audit generation time, matched/statement/passage token
+counts and unrounded coverage. Statuses are `missing_evidence`,
+`ambiguous_evidence`, `empty_text`, `low_overlap` and `lexical_overlap`.
+The Story page exposes the same audit, passage inspection and a complete JSON
+download independent of the selected statement. No statement or reference is
+removed or repaired by auditing. Indices identify positions in that generated
+summary, not durable claim IDs.
+
+Token coverage uses unique tokens from the full supplied statement and one
+excerpt; a blank/whitespace excerpt falls back to its title, explicitly labelled.
+No tokens are inferred from other evidence. Missing/ambiguous references have
+no coverage score; a statement with no tokens has no score. Empty passage tokens
+cannot meet the threshold. Copies remain inspectable and are flagged. High
+coverage can occur for conflicting numbers or negations, and low coverage can
+occur for faithful paraphrases and statements synthesizing several passages.
+These are review signals, not semantic agreement, entailment, truth or citation
+authenticity judgments. The audit checks only the supplied summary, without
+re-reading articles, fetching sources or validating historical anchors. It reads
+and writes no application rows. Runtime/memory and export size scale with the
+summary, token sets and cited passages; the complete export is not paginated.
+
+### Historical fixture measurements
+
 Ten largest stories, deterministic extractive summarizer:
 
 | metric | value |
