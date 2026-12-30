@@ -178,6 +178,21 @@ separate these representations** — so the compression finding is a claim about
 cost, not about quality. Separating them needs a corpus with more paraphrase
 and less proper-noun overlap.
 
+TF-IDF queries use sparse term postings and retain only matching documents for
+filtering and top-k selection. Scores remain float32 with corpus-row tie order.
+To compare this path with the former dense-score scan on a synthetic corpus:
+
+```bash
+scripts/run.sh python scripts/benchmark_tfidf.py --documents 50000 --repeats 50 > /tmp/tfidf-benchmark.json
+```
+
+The JSON includes raw query timings, environment versions, sparse matrix bytes
+and checks of returned IDs/scores for rare, topic, common and unmatched queries,
+including rare/common queries filtered to a third of the corpus.
+Fitting and live API overhead are excluded; these timings do not establish
+retrieval quality or real-corpus performance. See [architecture](docs/architecture.md)
+for storage and workspace limits. Existing benchmark tables are unchanged.
+
 Also from this run: a typed graph of 8,367 nodes and 20,518 edges (94% in one
 component), and power-iteration PageRank with explicit dangling-node
 redistribution — converged on every query, stationary-mass error 9.8e-15, and a
