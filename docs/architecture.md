@@ -122,6 +122,30 @@ centroid weighting rule are otherwise unchanged.
 signal and `retrieval/explain.py` renders it. There is no publisher-reputation
 term anywhere, because it could not be explained or justified.
 
+**TF-IDF queries follow term postings.** The fitted document-by-term matrix is
+stored once as CSC. Its transpose is a shared-buffer CSR term-by-document view;
+multiplying a sparse query row by that view visits postings for query terms and
+produces a sparse row of matching documents. Query results are never converted
+to a dense corpus-sized score array. Sort matching row indices before float32
+top-k selection so equal scores retain the existing corpus-row tie order.
+Apply `allowed_ids` to matching documents, before top-k; ranks remain
+contiguous. Empty allowed sets, nonpositive limits and queries without known
+terms return early. Mismatched ID/text counts fail before fitting.
+
+This reduces explicit result storage/filtering/selection from all documents
+to nonzero matches, with an O(m log m) index sort for m matches. Common terms can
+still match the full corpus, and SciPy sparse multiplication may allocate O(n)
+workspace for n documents. Index construction still fits all supplied text and
+temporarily converts CSR to CSC. CSC pointer storage scales with vocabulary
+size rather than document count and can be larger; `memory_bytes()` counts the
+resident sparse buffers, excluding vocabulary, article IDs, fit temporaries and
+query workspace. Live search still fits on the filtered corpus per request;
+this change does not introduce a TF-IDF cache or change IDF populations.
+Rare-query filters use set membership on matched IDs. When more than half the
+corpus matches and the allowed-ID set is at most twice that size, vectorized
+membership avoids a broad Python loop. Its full-ID conversion and allowed-ID
+array each remain bounded by twice the match count; neither is retained.
+
 **Story exploration is opt-in and follows reranking.** `SearchRequest.one_per_story`
 (also exposed by the API, CLI and Streamlit) expands the retrieval budget to
 `min(1000, max(100, top_k * 10))`. Filters and duplicate exclusion run as before;

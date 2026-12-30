@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csc_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from newstrace.representations.embedder import Embedder, get_embedder, l2_normalize
@@ -185,11 +185,13 @@ class DenseRetriever:
 
 
 class TfidfRetriever:
-    """Lexical TF-IDF baseline; no external service, no embeddings."""
+    """Lexical TF-IDF baseline with term postings and sparse query results."""
 
     method = "tfidf"
 
     def __init__(self, article_ids: Sequence[int], texts: Sequence[str]) -> None:
+        if len(article_ids) != len(texts):
+            raise ValueError("article_ids and texts disagree on the number of documents")
         self.article_ids = list(article_ids)
         self.vectorizer = TfidfVectorizer(
             lowercase=True,
@@ -200,10 +202,12 @@ class TfidfRetriever:
         )
         # Preserve document rows even when tokenization removes every term.
         # Such corpora have no lexical matches and no fitted query transformer.
-        self.matrix = csr_matrix((len(texts), 0), dtype=np.float64)
+        # CSC columns are term postings. Transposing gives a CSR term-by-document
+        # view (shared buffers), so query multiplication visits only query terms.
+        self.matrix = csc_matrix((len(texts), 0), dtype=np.float64)
         if texts:
             try:
-                self.matrix = self.vectorizer.fit_transform(list(texts))
+                self.matrix = self.vectorizer.fit_transform(list(texts)).tocsc()
             except ValueError as exc:
                 if not str(exc).startswith("empty vocabulary;"):
                     raise
@@ -211,22 +215,45 @@ class TfidfRetriever:
     def search(
         self, query: str, *, k: int = 10, allowed_ids: set[int] | None = None
     ) -> list[ScoredHit]:
-        if not self.article_ids or self.matrix.shape[1] == 0:
+        if (
+            k <= 0
+            or not self.article_ids
+            or self.matrix.shape[1] == 0
+            or (allowed_ids is not None and not allowed_ids)
+        ):
             return []
         q = self.vectorizer.transform([query])
-        scores = np.asarray((self.matrix @ q.T).todense()).reshape(-1).astype(np.float32)
+        if q.nnz == 0:
+            return []
+        # Keep only nonzero matches instead of densifying an n-document column.
+        # SciPy may still use O(n) multiplication workspace internally; this
+        # avoids the explicit dense result and full-corpus filtering/top-k scan.
+        matches = (q @ self.matrix.T).tocsr()
+        matches.sort_indices()
+        rows = matches.indices
+        scores = matches.data.astype(np.float32)
+        keep = np.isfinite(scores) & (scores > 0.0)
         if allowed_ids is not None:
-            allowed = np.fromiter(allowed_ids, dtype=np.int64, count=len(allowed_ids))
-            mask = np.isin(np.asarray(self.article_ids, dtype=np.int64), allowed)
-            scores = np.where(mask, scores, -np.inf).astype(np.float32)
+            if rows.size > len(self.article_ids) // 2 and len(allowed_ids) <= 2 * rows.size:
+                # For broad matches, vectorize membership as in the old path.
+                # Both full-ID conversion and allowed-ID storage are bounded
+                # by twice the match count; rare queries keep scalar lookups.
+                ids = np.asarray(self.article_ids, dtype=np.int64)[rows]
+                allowed = np.fromiter(allowed_ids, dtype=np.int64, count=len(allowed_ids))
+                keep &= np.isin(ids, allowed)
+            else:
+                keep &= np.fromiter(
+                    (self.article_ids[int(row)] in allowed_ids for row in rows),
+                    dtype=np.bool_,
+                    count=rows.size,
+                )
+        rows, scores = rows[keep], scores[keep]
         hits = []
         for rank, idx in enumerate(top_k(scores, k), start=1):
             score = float(scores[idx])
-            if not np.isfinite(score) or score <= 0.0:
-                continue
             hits.append(
                 ScoredHit(
-                    article_id=self.article_ids[int(idx)],
+                    article_id=self.article_ids[int(rows[idx])],
                     score=score,
                     rank=rank,
                     method="tfidf",

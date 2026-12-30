@@ -58,6 +58,27 @@ no hits. Cutoff selection uses partitioning and a tie scan, sorting only the
 selected rows. This ranking fix does not regenerate the historical measurements
 below; rerun evaluation before comparing results under the updated tie policy.
 
+**Sparse lexical scoring.** TF-IDF uses the same vectorizer, IDF population,
+float64 weights and float32 retrieval scores while following term postings;
+only nonzero matches reach filtering/top-k. Match indices are sorted to retain
+corpus-row score ties. Sparse multiplication can accumulate floating-point sums
+in a different order; regression oracles compare scores within 1e-7 relative
+tolerance and require the same returned IDs on the tested corpora. This is not
+a universal bitwise-equivalence guarantee for arbitrarily close scores.
+
+`scripts/benchmark_tfidf.py` compares this search path with the former dense
+result path using one fitted vocabulary and a deterministic synthetic corpus.
+It checks returned IDs/scores, warms each path twice, alternates/interleaves
+timing order and emits every timing sample with Python/library/platform versions.
+Cases cover a unique marker, a shared topic, a ubiquitous phrase and an unknown
+term, plus rare/common queries filtered to every third corpus row. Both paths
+include query transformation, filtering and top-k; fitting is excluded.
+Sparse matrix bytes exclude vocabulary, IDs and workspace; both representations
+coexist only for this comparison. Treat measurements as a local query-only
+microbenchmark, not end-to-end API latency, memory peaks, quality or evidence of
+real-corpus speedups. There are no timing assertions or regenerated historical
+benchmark tables.
+
 **Relevance judgments** come, in order of preference, from reviewer labels
 (`data/labels/retrieval_judgments.csv`), the synthetic fixture story labels, or
 silver labels derived from the system's own clustering. The report records which
