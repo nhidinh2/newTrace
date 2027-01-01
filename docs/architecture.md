@@ -278,3 +278,40 @@ the stored article population and groups domains. The two reads are live views
 under the caller's database isolation; concurrent ingestion can move pages or
 make totals and rows momentarily differ. No background cache, external request,
 model initialization or database migration is required by the audit service.
+
+### Claim evidence coverage map
+
+`claims.coverage.build_claim_coverage` shares one typed schema between
+`GET /stories/{id}/claim-coverage`, the Story Claims panel and its JSON download.
+It consumes `load_story` and the existing eagerly loaded `load_claims` rows.
+A nonempty story requires four SELECTs, a story without claims three and an
+unknown story one. There are no writes, extractions, source requests or per-cell
+queries. Current member records determine normalized domains and eligibility.
+
+Columns include every known non-duplicate member domain, even without recorded
+claim evidence. Nonempty cells count distinct article IDs and evidence rows
+separately and retain every stored stance. Missing cells are absent from the
+sparse JSON, not negative claims about publisher coverage. Every evidence row
+retains its ID, article ID, current source metadata, full stored excerpt and
+one eligibility value. Exclusion precedence is `missing_article`,
+`outside_story`, `near_duplicate`, `unknown_domain`; counters are mutually
+exclusive. Excluded evidence remains inspectable and downloadable. Rows sort by
+eligible domain count then claim ID; sources and cells sort by normalized domain,
+evidence by row ID. Repeated passages do not inflate article/domain counts.
+
+The UI viewport limits rendered matrix size to 20 claims × eight domains and
+passage inspection to ten records. Pagination and stale selections reset after
+filters or live record changes. Export always includes the entire map, including
+empty claims, unknown/copy/historical evidence and source columns without cells.
+New inspector links allow only HTTP(S) URLs with a host; excerpt text is displayed
+as plain text.
+
+The builder uses O(member articles + claims + evidence) working memory, plus
+sorting; it does not materialize a full claims × sources matrix. The complete
+API response and download still grow with all supplied records and passage
+lengths: UI pagination is not server-side pagination or a memory cap. Database
+reads are sequential live reads rather than an atomic historical snapshot.
+Stored stances/excerpts are not revalidated; missing evidence can reflect
+extraction/grouping limits, including the automatic 40-group cap. This feature
+measures recorded evidence distribution, not agreement, truth, measured recall
+or ownership independence. Existing claim statuses and summaries are unchanged.

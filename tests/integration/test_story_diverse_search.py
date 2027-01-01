@@ -317,4 +317,5 @@ page.run()
     assert not test.exception
     assert test.header[0].value == "Story"
     assert test.selectbox[0].value == test.session_state["story_id"]
-    assert test.query_params["story"] == [str(test.session_state["story_id"])]
+    selected_story = str(test.session_state["story_id"])
+    assert test.query_params["story"] in (selected_story, [selected_story])

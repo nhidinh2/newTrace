@@ -11,6 +11,7 @@ import html
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
 import streamlit as st
@@ -18,6 +19,7 @@ from sqlalchemy import func, select
 
 from newstrace import __version__
 from newstrace.api.serializers import claim_to_schema
+from newstrace.claims.coverage import ClaimCoverage, build_claim_coverage
 from newstrace.claims.evidence import load_claims
 from newstrace.config import get_llm_settings, get_settings, load_topics
 from newstrace.coverage import corpus_coverage
@@ -527,6 +529,8 @@ def page_story_detail() -> None:
 
         with tab_claims:
             claims = load_claims(session, story_id)
+            with st.expander("Explore claim coverage", expanded=True):
+                render_claim_coverage(build_claim_coverage(bundle, claims))
             if not claims:
                 st.info("No claims extracted for this story.")
             for claim, evidence in claims[:30]:
@@ -571,6 +575,146 @@ def page_story_detail() -> None:
             ]
             frame = pd.DataFrame(rows)
             st.dataframe(frame, width="stretch", column_config=column_config(frame))
+
+
+def _coverage_page(total: int, size: int, key: str, label: str) -> int:
+    pages = max(1, (total + size - 1) // size)
+    if not 1 <= st.session_state.get(key, 1) <= pages:
+        st.session_state[key] = 1
+    if pages == 1:
+        st.session_state[key] = 1
+        return 0
+    page = st.number_input(label, min_value=1, max_value=pages, value=1, step=1, key=key)
+    return (int(page) - 1) * size
+
+
+def render_claim_coverage(coverage: ClaimCoverage) -> None:
+    """A bounded viewport over a complete sparse evidence map."""
+    st.markdown("#### Recorded claim evidence map")
+    columns = st.columns(3)
+    columns[0].metric("Stored claims", len(coverage.claims))
+    columns[1].metric("Eligible source domains", len(coverage.sources))
+    columns[2].metric("Excluded evidence records", sum(coverage.excluded_evidence_counts.values()))
+    st.caption(
+        "Counts stored evidence in current non-duplicate reports, including disputed stances. "
+        "— means no eligible recorded evidence; it does not show publisher silence or agreement."
+    )
+    with st.expander("What the map counts"):
+        st.caption(coverage.note)
+        if coverage.excluded_evidence_counts:
+            st.caption(
+                "Excluded evidence: "
+                + " · ".join(
+                    f"{key.replace('_', ' ')}: {value}"
+                    for key, value in coverage.excluded_evidence_counts.items()
+                )
+            )
+    st.caption(
+        f"Current story: {coverage.member_article_count} articles · "
+        f"{coverage.duplicate_member_count} flagged copies · "
+        f"{coverage.unknown_domain_member_count} non-duplicate articles without a domain."
+    )
+    prefix = f"claim_coverage_{coverage.story_id}"
+    st.download_button(
+        "Download complete claim evidence map (JSON)",
+        data=coverage.model_dump_json(indent=2),
+        file_name=f"story-{coverage.story_id}-claim-coverage.json",
+        mime="application/json",
+        key=f"{prefix}_download",
+    )
+    if not coverage.claims:
+        st.info("No stored claims to map for this story.")
+        return
+    choice = st.selectbox(
+        "Show claims with recorded evidence from",
+        ["All domain counts", "Zero domains", "One domain", "Multiple domains"],
+        key=f"{prefix}_filter",
+    )
+    claims = [
+        row
+        for row in coverage.claims
+        if choice == "All domain counts"
+        or (choice == "Zero domains" and row.domain_count == 0)
+        or (choice == "One domain" and row.domain_count == 1)
+        or (choice == "Multiple domains" and row.domain_count > 1)
+    ]
+    signature = (choice, tuple(row.claim_id for row in claims))
+    if st.session_state.get(f"{prefix}_population") != signature:
+        st.session_state[f"{prefix}_claims_page"] = 1
+        st.session_state[f"{prefix}_population"] = signature
+    if not claims:
+        st.info("No claims match this domain-count filter.")
+        return
+    start = _coverage_page(len(claims), 20, f"{prefix}_claims_page", "Claim map page")
+    shown = claims[start : start + 20]
+    domains = [source.domain for source in coverage.sources]
+    source_start = _coverage_page(len(domains), 8, f"{prefix}_sources_page", "Source map page")
+    shown_domains = domains[source_start : source_start + 8]
+    rows = []
+    for row in shown:
+        cells = {cell.domain: cell.article_count for cell in row.cells}
+        rows.append(
+            {
+                "Claim": f"#{row.claim_id} · {truncate(row.text, 100)}",
+                "Domains (all)": row.domain_count,
+                **{f"Source · {d}": str(cells[d]) if d in cells else "—" for d in shown_domains},
+            }
+        )
+    frame = pd.DataFrame(rows)
+    styled = frame.style.map(
+        lambda value: (
+            "background-color: #2D3F4D; color: #E6EDF2"
+            if value != "—"
+            else "background-color: #1C1917; color: #8F8679"
+        ),
+        subset=[f"Source · {d}" for d in shown_domains],
+    )
+    st.dataframe(styled, hide_index=True, width="stretch")
+    st.caption(
+        f"Claims {start + 1}–{start + len(shown)} of {len(claims)} matching "
+        f"({len(coverage.claims)} total); domains {source_start + 1 if domains else 0}–"
+        f"{source_start + len(shown_domains)} of {len(domains)}. "
+        "Numbers = distinct eligible articles; — = no eligible recorded evidence. "
+        "Rows with fewer domains appear first; domain counts include every source page."
+    )
+    by_id = {row.claim_id: row for row in shown}
+    selected_key = f"{prefix}_claim"
+    if st.session_state.get(selected_key) not in by_id:
+        st.session_state[selected_key] = shown[0].claim_id
+    selected = st.selectbox(
+        "Inspect mapped claim",
+        list(by_id),
+        format_func=lambda value: f"#{value} · {truncate(by_id[value].text, 100)}",
+        key=selected_key,
+    )
+    claim = by_id[selected]
+    st.text(claim.text)
+    if not claim.evidence:
+        st.info("This stored claim has no evidence records.")
+        return
+    evidence_start = _coverage_page(
+        len(claim.evidence), 10, f"{prefix}_{selected}_evidence_page", "Evidence page"
+    )
+    for evidence in claim.evidence[evidence_start : evidence_start + 10]:
+        with st.expander(
+            f"Evidence #{evidence.evidence_id} · {evidence.domain or 'unknown domain'} · "
+            f"{evidence.eligibility.replace('_', ' ')}"
+        ):
+            st.caption(
+                f"Article #{evidence.article_id} · stored stance: {evidence.stance} · "
+                f"{fmt_time(evidence.published_at)}"
+            )
+            st.text(evidence.title)
+            st.text(evidence.excerpt or "(Empty stored excerpt)")
+            with contextlib.suppress(ValueError):
+                parsed = urlsplit(evidence.url)
+                if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+                    st.link_button("Open report", evidence.url)
+    st.caption(
+        f"Evidence {evidence_start + 1}–{min(evidence_start + 10, len(claim.evidence))} "
+        f"of {len(claim.evidence)}; includes excluded records. "
+        "Download contains all claims, sources and full stored excerpts regardless of filters."
+    )
 
 
 def page_search() -> None:
