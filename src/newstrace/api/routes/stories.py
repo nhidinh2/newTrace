@@ -13,6 +13,7 @@ from newstrace.api.serializers import (
     story_to_schema,
     timeline_entry_to_schema,
 )
+from newstrace.claims.coverage import ClaimCoverage, build_claim_coverage
 from newstrace.claims.evidence import load_claims
 from newstrace.db import get_db
 from newstrace.models import StoryCluster
@@ -25,6 +26,14 @@ from newstrace.schemas import (
 from newstrace.stories import build_timeline, list_stories, load_story
 
 router = APIRouter(tags=["stories"])
+
+
+@router.get("/stories/{story_id}/claim-coverage", response_model=ClaimCoverage)
+def get_claim_coverage(story_id: int, session: Session = Depends(get_db)) -> ClaimCoverage:
+    bundle = load_story(session, story_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail=f"story {story_id} not found")
+    return build_claim_coverage(bundle, load_claims(session, story_id))
 
 
 @router.get("/stories", response_model=list[StorySummaryResponse])

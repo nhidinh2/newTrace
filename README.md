@@ -445,3 +445,26 @@ A story assignment does not establish clustering accuracy. “Not flagged as
 copies” does not establish independent reporting, and distinct domains may
 share ownership or original material. Source keys are lowercased and trimmed
 of surrounding spaces for this view only; blank keys form an unknown group.
+
+### Inspect claim coverage across publishers
+
+Open a story's **Claims → Explore claim coverage** panel to compare recorded
+claim evidence across current source domains. Shaded cells count distinct
+non-duplicate story articles; multiple passages from one article count once.
+Disputed and unclear stances still count as recorded evidence. Filter claims
+by zero, one or multiple domains, page through 20 claims and eight domains at a
+time, then select a claim to inspect its full stored passages, stances and
+report links (ten evidence records per page).
+
+`GET /stories/{id}/claim-coverage` and **Download complete claim evidence map
+(JSON)** return the same versioned, sparse map, with all claims, source domains,
+nonempty cells and evidence records regardless of UI filters. Domains with no
+extracted evidence remain visible. Copies, unknown domains, missing articles and
+evidence outside current story membership are excluded from counts but retained
+with explicit reasons. Source keys are trimmed and lowercased.
+
+**An empty cell means no eligible recorded evidence.** It does not establish
+that a publisher omitted or denied a claim. Extraction/grouping are heuristic
+and incomplete; normal automatic claim persistence caps at 40 groups. Counts
+do not establish agreement, source ownership independence or truth. Excerpts
+and stances are stored records, not newly checked against current article text.
