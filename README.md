@@ -341,6 +341,13 @@ BM25 over SQLite's FTS5 is available as `--method bm25`, and is what the
   commit, seed, configuration, counts and failures. The HTTP layer keeps a
   content-addressed response cache, so a run replays from disk without
   refetching a publisher.
+- **Article failures are isolated.** Ingestion saves each article together with
+  its duplicate-detection keys and full-text update in one savepoint. A failed
+  record cannot discard earlier successful records or leave partial enrichment;
+  counts advance only after savepoint completion. `persist_articles` leaves the
+  outer commit/rollback to its caller. A fatal persistence error rolls back the
+  pass and records a failed run; a downstream indexing error retains committed
+  articles and records `completed_with_errors` after rolling back partial indexing.
 - **No reputation term anywhere.** Every contributing signal is carried on
   `ScoredHit.signals` and rendered as a "why this ranked here" line. A
   publisher-trust weight would not be explainable or justifiable, so there

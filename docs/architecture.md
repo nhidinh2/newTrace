@@ -45,6 +45,39 @@ flowchart TD
 
 ## Design decisions
 
+**Ingestion savepoints include every article mutation.** `persist_articles`
+normalizes each record, then opens a savepoint around duplicate lookup, either
+insertion or metadata enrichment, blocking-key updates, embedding invalidation,
+full-text writes and the final ORM flush. Its result counters and indexing IDs
+advance only after the savepoint releases. A recoverable SQLAlchemy error rolls
+back just that record; earlier successful records and unrelated caller state
+remain pending. Invalid caller state flushed before the savepoint, lost
+connections, transaction-wide SQLite rollbacks and unexpected exceptions
+propagate to the caller instead of producing misleading partial-success counts.
+
+The caller owns the outer transaction: savepoint completion is not a durable
+article commit. On sqlite3's legacy transaction mode, an explicit `BEGIN` before
+the first ingestion savepoint prevents its release from committing independently
+of the caller's later rollback. An already active database transaction is left
+in place. Empty or normalization-only inputs do not open an ingestion savepoint.
+
+`run_ingestion` commits its audit header before fetching. Recoverable row errors
+produce `completed_with_errors`, with counts matching successful article
+savepoints when the persistence pass commits. A fatal persistence error discards
+the entire uncommitted pass, records `failed` with one pass-level failure and no
+successful article IDs, and retains the fetched count. A database outage can
+still prevent recording that failure; errors during the final outer commit are
+not converted into row failures. Standalone callers must commit successful work
+or roll back on fatal errors.
+
+Embedding/clustering/claim indexing follows the committed persistence pass.
+If indexing raises, its uncommitted work is rolled back before updating the audit
+to `completed_with_errors`, including when an ORM flush has invalidated the
+session. Committed articles, duplicate keys and full text remain available. The
+existing `failure_count` describes persistence failures; indexing errors appear
+in `errors.index`. Missing/unsupported FTS still uses the existing optional-index
+fallback; a swallowed FTS writer error is not reclassified by this change.
+
 **Embeddings are pluggable, with a working default.** `sentence-transformers` is
 an optional extra. When it is missing, `build_embedder` falls back to a
 deterministic feature-hashing embedder so ingest, clustering, search and the
