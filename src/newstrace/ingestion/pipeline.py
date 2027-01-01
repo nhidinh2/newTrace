@@ -2,15 +2,16 @@
 
 Every run is recorded as an :class:`~newstrace.models.IngestionRun` including the
 configuration, seed and git commit, so a run can be reproduced.  A failure part
-way through never leaves the database inconsistent: each article is committed in
-its own nested transaction and failures are counted, not raised.
+way through isolates recoverable database errors to one article savepoint.
+The caller owns the outer commit or rollback; counters advance only after an
+article and its local indexes have completed their savepoint.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -136,61 +137,96 @@ def persist_articles(
             result.errors.append(f"normalize: {exc}")
             continue
 
+        _ensure_outer_transaction(session)
+        # begin_nested flushes pending caller state before opening a savepoint.
+        # Failures in that state belong to the caller, not this article.
+        savepoint = session.begin_nested()
         try:
-            verdict = detector.check(normalized)
-            if verdict.reason == "canonical_url":
-                # Already stored: idempotent re-ingestion, not a new duplicate row.
-                # A later adapter may still carry richer metadata (GDELT's artlist
-                # mode has no description; the feed does), so fill in blanks only.
-                if verdict.duplicate_of_id is not None and _enrich_existing(
-                    session, verdict.duplicate_of_id, normalized
-                ):
-                    result.article_ids.append(verdict.duplicate_of_id)
-                result.skipped += 1
-                continue
-
-            article = Article(
-                url=normalized.url,
-                canonical_url=normalized.canonical_url,
-                title=normalized.title,
-                description=normalized.description,
-                excerpt=normalized.excerpt,
-                source_domain=normalized.source_domain,
-                language=normalized.language,
-                topic=normalized.topic,
-                published_at=normalized.published_at,
-                retrieved_at=utcnow(),
-                raw_payload_hash=normalized.raw_payload_hash,
-                normalized_text_hash=normalized.normalized_text_hash,
-                normalized_title_hash=normalized.normalized_title_hash,
-                extraction_method=normalized.extraction_method,
-                source_adapter=normalized.source_adapter,
-                is_near_duplicate=verdict.is_duplicate,
-                duplicate_of_article_id=verdict.duplicate_of_id,
-                duplicate_reason=verdict.reason,
-                duplicate_similarity=verdict.similarity if verdict.is_duplicate else None,
-                ingestion_run_id=run.id if run is not None else None,
-                extra=dict(normalized.extra),
-            )
-            with session.begin_nested():
-                session.add(article)
-            session.flush()
-            index_article(session, article)
-            index_article_text(session, article)
-            session.flush()
+            with savepoint:
+                article_id, outcome = _persist_article(session, normalized, detector, run)
+                session.flush()
         except SQLAlchemyError as exc:
-            session.rollback()
+            # The context rolls back only this savepoint, including index writes
+            # and enrichment. Never roll back earlier articles or caller work.
+            if not session.is_active or getattr(exc, "connection_invalidated", False):
+                raise
+            connection = session.connection()
+            if connection.dialect.name == "sqlite" and not getattr(
+                connection.connection.driver_connection, "in_transaction", True
+            ):
+                # Some SQLite errors roll back the entire transaction. No
+                # earlier success can be claimed or continued in that case.
+                raise
             result.failures += 1
             result.errors.append(f"persist: {exc.__class__.__name__}: {exc}")
             continue
 
-        result.article_ids.append(article.id)
-        if verdict.is_duplicate:
+        if article_id is not None:
+            result.article_ids.append(article_id)
+        if outcome == "skipped":
+            result.skipped += 1
+        elif outcome == "duplicates":
             result.duplicates += 1
         else:
             result.inserted += 1
 
     return result
+
+
+def _ensure_outer_transaction(session: Session) -> None:
+    """Keep SQLite savepoint release subordinate to the caller's transaction."""
+    connection = session.connection()
+    if connection.dialect.name == "sqlite":
+        # sqlite3's legacy mode does not BEGIN for reads or SAVEPOINT. Without
+        # this, releasing the first savepoint can commit an article even when
+        # the caller subsequently rolls back its SQLAlchemy transaction.
+        driver = connection.connection.driver_connection
+        if getattr(driver, "in_transaction", True) is False:
+            connection.exec_driver_sql("BEGIN")
+
+
+def _persist_article(
+    session: Session,
+    normalized: NormalizedArticle,
+    detector: DuplicateDetector,
+    run: IngestionRun | None,
+) -> tuple[int | None, Literal["inserted", "duplicates", "skipped"]]:
+    """Apply one article's changes inside the caller's active savepoint."""
+    verdict = detector.check(normalized)
+    if verdict.reason == "canonical_url":
+        # A feed may enrich metadata absent from an earlier GDELT report.
+        existing_id = verdict.duplicate_of_id
+        changed = existing_id is not None and _enrich_existing(session, existing_id, normalized)
+        return (existing_id if changed else None), "skipped"
+
+    article = Article(
+        url=normalized.url,
+        canonical_url=normalized.canonical_url,
+        title=normalized.title,
+        description=normalized.description,
+        excerpt=normalized.excerpt,
+        source_domain=normalized.source_domain,
+        language=normalized.language,
+        topic=normalized.topic,
+        published_at=normalized.published_at,
+        retrieved_at=utcnow(),
+        raw_payload_hash=normalized.raw_payload_hash,
+        normalized_text_hash=normalized.normalized_text_hash,
+        normalized_title_hash=normalized.normalized_title_hash,
+        extraction_method=normalized.extraction_method,
+        source_adapter=normalized.source_adapter,
+        is_near_duplicate=verdict.is_duplicate,
+        duplicate_of_article_id=verdict.duplicate_of_id,
+        duplicate_reason=verdict.reason,
+        duplicate_similarity=verdict.similarity if verdict.is_duplicate else None,
+        ingestion_run_id=run.id if run is not None else None,
+        extra=dict(normalized.extra),
+    )
+    session.add(article)
+    session.flush()
+    index_article(session, article)
+    index_article_text(session, article)
+    return article.id, "duplicates" if verdict.is_duplicate else "inserted"
 
 
 def _enrich_existing(session: Session, article_id: int, normalized: NormalizedArticle) -> bool:
@@ -250,7 +286,21 @@ def run_ingestion(
         session.commit()
         return run, IngestionResult(failures=1, errors=[str(exc)])
 
-    result = persist_articles(session, fetched, run=run, settings=settings)
+    try:
+        result = persist_articles(session, fetched, run=run, settings=settings)
+    except Exception as exc:
+        # A lost connection/outer transaction is not an isolated row failure.
+        # The run header was committed before fetching; retain a failed audit
+        # after discarding the uncommitted persistence pass.
+        logger.error("Ingestion persistence failed: %s", exc)
+        session.rollback()
+        run.status = "failed"
+        run.finished_at = utcnow()
+        run.fetched_count = len(fetched)
+        run.failure_count = 1
+        run.errors = {"persist": f"{exc.__class__.__name__}: {exc}"}
+        session.commit()
+        return run, IngestionResult(fetched=len(fetched), failures=1, errors=[str(exc)])
 
     run.fetched_count = result.fetched
     run.inserted_count = result.inserted
@@ -269,6 +319,10 @@ def run_ingestion(
             index_articles(session, result.article_ids)
         except Exception as exc:
             logger.error("Indexing failed after ingestion: %s", exc)
+            # Persistence and its audit counts were already committed. Discard
+            # the failed indexing pass before writing its error status, even
+            # when an ORM flush left the session in pending-rollback state.
+            session.rollback()
             run.errors = {**(run.errors or {}), "index": str(exc)}
             run.status = "completed_with_errors"
             session.commit()
